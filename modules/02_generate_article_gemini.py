@@ -1,0 +1,86 @@
+"""Module 2 : génère l'article anglais en HTML avec l'API Gemini."""
+# Les imports fournissent le client HTTP, les données requises et les paramètres.
+import requests
+from modules.common import require_text, setting
+
+# Le modèle suit exactement celui déclaré dans le blueprint Make.
+MODEL_NAME = "gemini-3.5-flash-lite"
+# L'instruction système impose un HTML de blog propre, sans document HTML complet.
+SYSTEM_INSTRUCTION = (
+    "Tu es un rédacteur web expert en tourisme et voyage. Tu écris des articles "
+    "captivants, bien structurés pour le SEO, avec un ton inspirant et des conseils "
+    "pratiques concrets. Tu réponds uniquement avec le contenu HTML demandé, sans "
+    "texte d'introduction ni balises markdown ```html. Utilise des balises <h2>, "
+    "<h3>, <p> et <ul> lorsque pertinent, et n'inclus aucune balise <html> ou <body>."
+)
+
+
+def build_prompt(row: dict) -> str:
+    """Compose le prompt fidèle au blueprint à partir des colonnes de la feuille."""
+    # Les champs du blueprint sont A=Continent, B=Destination, C=Thème, D=Titre et E=Angle.
+    # Les en-têtes alternatifs descriptifs sont aussi acceptés pour les appels externes.
+    title = require_text(row.get("D") or row.get("Article title"), "Article title")
+    destination = require_text(row.get("B") or row.get("Destination / geographic focus"), "Destination")
+    continent = require_text(row.get("A") or row.get("Continent"), "Continent")
+    theme = require_text(row.get("C") or row.get("Editorial theme"), "Editorial theme")
+    angle = require_text(row.get("E") or row.get("Suggested article angle"), "Suggested angle")
+    # Le prompt exige l'anglais et un minimum de 1 000 mots, comme le scénario Make.
+    return (
+        "Write a complete travel blog article in ENGLISH (at least 1,000 words) "
+        "as clean HTML using <h2>, <h3>, <p>, and <ul>, without <html>, <body>, "
+        "or ```html fences.\n\n"
+        f"Original title: {title}\nDestination: {destination} ({continent})\n"
+        f"Editorial theme: {theme}\nSuggested angle: {angle}"
+    )
+
+
+def generate_article(row: dict, mock: bool = False) -> str:
+    """Demande à Gemini un article et renvoie uniquement son contenu textuel."""
+    # Le prompt est aussi validé en mode simulé pour vérifier les données d'entrée.
+    prompt = build_prompt(row)
+    # Le mock évite tout coût API tout en donnant un contenu HTML exploitable en test.
+    if mock:
+        return (
+            "<h2>A thoughtful weekend in Lisbon</h2>"
+            "<p>Discover the city's neighborhoods, food, viewpoints, and practical tips.</p>"
+            "<h3>Plan a relaxed itinerary</h3><ul><li>Explore on foot.</li></ul>"
+        )
+    # La clé API est conservée dans .env et jamais inscrite dans le code source.
+    api_key = setting("GEMINI_API_KEY")
+    # Le point d'accès REST correspond à l'API Gemini generateContent.
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
+    # La requête contient l'instruction système et le prompt utilisateur séparément.
+    response = requests.post(
+        endpoint,
+        params={"key": api_key},
+        json={
+            "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "text/plain"},
+        },
+        timeout=120,
+    )
+    # Les erreurs HTTP sont remontées avec le corps utile au diagnostic.
+    response.raise_for_status()
+    # La réponse JSON doit contenir au moins une partie texte.
+    payload = response.json()
+    try:
+        article = payload["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except (KeyError, IndexError, TypeError) as error:
+        raise RuntimeError(f"Réponse Gemini sans contenu texte exploitable : {payload}") from error
+    # L'API est priée de ne pas produire de clôture Markdown; on refuse plutôt que masquer ce défaut.
+    if not article or "```html" in article.lower() or "<html" in article.lower() or "<body" in article.lower():
+        raise RuntimeError("Gemini a renvoyé un contenu vide ou contenant une enveloppe HTML/Markdown interdite.")
+    # Le HTML prêt à être envoyé au document et au brouillon Blogger est renvoyé.
+    return article
+
+
+def run(row: dict | None = None, mock: bool = False) -> str:
+    """Point d'entrée du module, avec ligne de démonstration autonome."""
+    # Une ligne de test cohérente permet d'exécuter le module indépendamment.
+    sample = row or {
+        "A": "Europe", "B": "Lisbon", "C": "Slow travel",
+        "D": "A Weekend in Lisbon", "E": "A relaxed weekend itinerary",
+    }
+    # Le contenu généré est directement transmis à l'étape suivante.
+    return generate_article(sample, mock=mock)
