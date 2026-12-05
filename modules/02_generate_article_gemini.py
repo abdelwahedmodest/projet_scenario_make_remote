@@ -1,5 +1,7 @@
 """Module 2 : génère l'article anglais en HTML avec l'API Gemini."""
 # Les imports fournissent le client HTTP, les données requises et les paramètres.
+import time
+
 import requests
 from modules.common import require_text, setting
 
@@ -50,16 +52,22 @@ def generate_article(row: dict, mock: bool = False) -> str:
     # Le point d'accès REST correspond à l'API Gemini generateContent.
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
     # La requête contient l'instruction système et le prompt utilisateur séparément.
-    response = requests.post(
-        endpoint,
-        params={"key": api_key},
-        json={
-            "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "text/plain"},
-        },
-        timeout=120,
-    )
+    request_data = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "text/plain"},
+    }
+    # Les indisponibilités transitoires sont réessayées avec un délai croissant.
+    for attempt in range(4):
+        response = requests.post(
+            endpoint,
+            headers={"x-goog-api-key": api_key},
+            json=request_data,
+            timeout=120,
+        )
+        if response.status_code not in {429, 500, 502, 503, 504} or attempt == 3:
+            break
+        time.sleep(2 ** attempt)
     # Les erreurs HTTP sont remontées avec le corps utile au diagnostic.
     response.raise_for_status()
     # La réponse JSON doit contenir au moins une partie texte.

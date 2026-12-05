@@ -15,9 +15,11 @@ def update_row(
         raise ValueError("Le numéro de ligne doit être supérieur ou égal à 2.")
     # Le statut est obligatoire, tandis qu'un brouillon peut ne pas avoir d'URL publique.
     status = require_text(status, "Status")
-    # Une URL fournie est vérifiée avant tout envoi d'écriture.
-    if published_url is not None:
+    # Une URL absente ou vide signifie qu'il ne faut pas écraser la valeur existante en G.
+    if published_url is not None and str(published_url).strip():
         published_url = require_text(published_url, "Published URL")
+    else:
+        published_url = None
     # Le mode simulé indique les valeurs qui auraient été écrites.
     if mock:
         return {

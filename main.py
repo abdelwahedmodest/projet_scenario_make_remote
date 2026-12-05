@@ -42,27 +42,47 @@ def run_pipeline(mock: bool = False) -> dict:
     document = importlib.import_module(MODULES["4"]).run(
         row=row, photo=photo, article_html=article, mock=mock
     )
-    # Blogger reçoit le titre source, la photo et le contenu généré en brouillon.
-    draft = importlib.import_module(MODULES["5"]).run(
+    # Blogger publie le contenu en direct par défaut; BLOGGER_POST_STATUS peut garder un brouillon.
+    post = importlib.import_module(MODULES["5"]).run(
         row=row, photo=photo, article_html=article, mock=mock
     )
-    # Un brouillon n'a pas d'URL publique; le GET Blogger est réservé aux posts publiés.
-    # Sheets enregistre son statut sans écrire une URL qui ne serait pas accessible.
+    # L'adaptateur 6 appelle le client HTTP autonome et son .env dédié.
+    blogger_post = importlib.import_module(MODULES["6"]).run(
+        post_id=post["id"], post_status=post.get("status"), mock=mock
+    )
+    blogger_status = blogger_post.get("blogger_status") or blogger_post.get("status") or "UNKNOWN"
+    published_url = blogger_post.get("published_url") or blogger_post.get("publishedURL")
+    if published_url:
+        sheet_status = "Publié"
+        pipeline_status = "success"
+    elif blogger_status == "DRAFT":
+        sheet_status = "Brouillon"
+        pipeline_status = "success"
+    else:
+        sheet_status = "Publication en attente"
+        pipeline_status = "pending"
+    # La colonne G est actualisée uniquement lorsque Blogger confirme une URL publique.
     update = importlib.import_module(MODULES["7"]).run(
-        row=row, status="Brouillon", mock=mock
+        row=row, published_url=published_url, status=sheet_status, mock=mock
     )
     # La synthèse des réponses permet de vérifier les ressources générées.
     result = {
-        "status": "success",
+        "status": pipeline_status,
         "row_number": row["__ROW_NUMBER__"],
         "document_id": document.get("id"),
-        "post_id": draft["id"],
-        "blogger_status": "draft",
-        "published_url": None,
+        "post_id": post["id"],
+        "blogger_status": blogger_status,
+        "blogger_lookup_status": blogger_post.get("lookup_status", "OK"),
+        "published_url": published_url,
+        "blogger_error": blogger_post.get("error"),
         "sheet_update": update,
     }
     # La fin du pipeline est explicitement consignée.
-    LOGGER.info("Pipeline terminé; brouillon Blogger : %s", draft["id"])
+    LOGGER.info(
+        "Pipeline terminé; état du post Blogger %s : %s",
+        blogger_status,
+        post["id"],
+    )
     # Les résultats sont fournis à l'appelant CLI ou à un programme externe.
     return result
 
