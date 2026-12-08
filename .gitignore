@@ -1,5 +1,6 @@
 .env
 modules/.env.http_blogger
 token.json
+service-account.json
 __pycache__/
 *.py[cod]

@@ -152,6 +152,40 @@ Pour un service `systemd`, configurez au minimum `WorkingDirectory`,
 `Restart=on-failure`; fournissez les variables d'environnement nécessaires via
 un fichier protégé ou l'environnement du service.
 
+## Publication périodique avec GitHub Actions
+
+Le workflow `.github/workflows/travel-publisher.yml` exécute `python main.py`
+sur un runner Linux toutes les 15 minutes (cron UTC). Il est placé sur la
+branche par défaut `master`; les exécutions planifiées ne démarrent que depuis
+la branche par défaut. `workflow_dispatch` permet aussi de lancer le workflow
+manuellement depuis l’onglet Actions, en choisissant une branche comme
+`thirdversion`.
+
+Ajoutez ces **Actions repository secrets** dans les paramètres GitHub :
+
+| Secret | Contenu |
+|---|---|
+| `GEMINI_API_KEY` | Clé API Gemini. |
+| `UNSPLASH_ACCESS_KEY` | Clé API Unsplash. |
+| `GOOGLE_TOKEN_JSON_BASE64` | Contenu de `token.json` encodé en base64; le jeton doit avoir un refresh token valide et les scopes Google requis. |
+| `HTTP_BLOGGER_ENV_BASE64` | Fichier complet `modules/.env.http_blogger` encodé en base64, avec les identifiants OAuth Blogger et un refresh/access token valide. |
+| `GOOGLE_SERVICE_ACCOUNT_JSON_BASE64` | Facultatif : fichier JSON du compte de service encodé en base64 pour Sheets/Drive. Blogger utilise toujours le jeton OAuth utilisateur. |
+| `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` | Facultatifs si les identifiants OAuth sont déjà inclus dans `token.json`; utiles pour renouveler ou réautoriser le jeton. |
+
+Sous Linux, encodez les deux fichiers sensibles sans les ajouter au dépôt :
+
+```bash
+base64 -w 0 token.json
+base64 -w 0 modules/.env.http_blogger
+```
+
+Le workflow reconstruit ces fichiers sur le runner à partir des secrets et ne
+les journalise pas. Les ID non secrets peuvent être surchargés avec les Actions
+repository variables `GOOGLE_SHEETS_ID`, `GOOGLE_SHEET_NAME`,
+`GOOGLE_DRIVE_FOLDER_ID` et `BLOGGER_BLOG_ID`. La variable
+`BLOGGER_POST_STATUS` vaut `LIVE` par défaut; choisissez `DRAFT` pour éviter
+une publication publique immédiate.
+
 ## Tester les modules séparément
 
 Les tests simulés ne nécessitent ni clés valides ni accès réseau :
