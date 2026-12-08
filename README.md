@@ -2,9 +2,9 @@
 
 Reproduction modulaire du scénario Make `automate_travel_blogger`. Le pipeline lit
 une ligne de l'onglet `Articles`, génère un article anglais avec Gemini, cherche
-une photo Unsplash, crée un document Google Docs, enregistre un brouillon Blogger,
-et marque la ligne Google Sheets comme `Brouillon` sans prétendre qu'un article
-non public a une URL publiée.
+une photo Unsplash, crée un document Google Docs, publie l'article sur Blogger
+en mode `LIVE` par défaut, puis écrit son URL publique dans Google Sheets. Le
+statut peut être basculé en `DRAFT` via la configuration.
 
 ## Architecture
 
@@ -14,8 +14,9 @@ non public a une URL publiée.
 | `modules/02_generate_article_gemini.py` | Gemini `createACompletionGeminiPro` (2) | Génère un article anglais d'au moins 1 000 mots en HTML. |
 | `modules/03_get_unsplash_photo.py` | Unsplash `getRandomPhoto` (4) | Cherche une photo de paysage et ses crédits. |
 | `modules/04_create_google_doc.py` | Google Docs `createADocument` (9) | Crée un document dans le dossier Drive cible. |
-| `modules/05_create_blogger_draft.py` | Blogger `ActionCreatePost` (5) | Crée le post au statut brouillon. |
-| `modules/06_get_blogger_post.py` | HTTP `MakeRequest` (8) | Récupération facultative des données d'un post publié via OAuth2; non appelée pour les brouillons. |
+| `modules/05_create_blogger_draft.py` | Blogger `ActionCreatePost` (5) | Crée un post `LIVE` par défaut ou `DRAFT` selon la configuration. |
+| `modules/06_get_blogger_post.py` | HTTP `MakeRequest` (8) | Adaptateur du pipeline vers le client HTTP Blogger autonome et son `.env` dédié. |
+| `modules/http_blogger_published_url.py` | Client HTTP autonome | GET OAuth2 Blogger v3; retourne `publishedURL`, `status` et la réponse brute. |
 | `modules/07_update_sheets_row.py` | Google Sheets `updateRow` (6) | Écrit le statut en F et une URL publique en G uniquement si elle est fournie. |
 | `main.py` | Orchestrateur | Enchaîne les étapes, journalise la progression et gère les erreurs. |
 
@@ -41,7 +42,17 @@ Copiez `.env.example` vers `.env` (un `.env` à placeholders est fourni) et comp
 | `GOOGLE_SHEETS_ID` / `GOOGLE_SHEET_NAME` | Identifiant du tableur et nom de l'onglet; valeurs du scénario déjà préremplies. |
 | `GOOGLE_DRIVE_FOLDER_ID` | ID du dossier Drive; valeur du scénario déjà préremplie. |
 | `BLOGGER_BLOG_ID` | Identifiant du blog Traveling; valeur du scénario déjà préremplie. |
+| `BLOGGER_POST_STATUS` | `LIVE` (par défaut) publie l'article immédiatement; utiliser `DRAFT` pour le garder privé. |
+| `BLOGGER_HTTP_TIMEOUT` / `BLOGGER_HTTP_RETRIES` | Délai maximal en secondes (40 par défaut) et nombre de reprises (2 par défaut) pour le GET Blogger. |
+| `PUBLISH_INTERVAL_MINUTES` | Intervalle entre les lancements de l'automatisation par `scheduler.py` (60 minutes par défaut; valeur minimale : 1). |
 | `GOOGLE_TOKEN_FILE` | Chemin du jeton OAuth utilisateur sauvegardé après le premier consentement. |
+
+La génération d'article utilise `gemini-3.5-flash-lite` en premier. En cas de
+HTTP 429/503 ou d'un quota signalé en HTTP 403, elle essaie dans l'ordre
+`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`,
+`gemini-3.5-flash-lite`, puis `gemini-3.1-flash-lite` (sans répéter le modèle
+principal). Les erreurs temporaires HTTP 500/502/504 conservent leurs reprises
+avec délai croissant.
 
 Activez les API correspondantes dans Google Cloud et configurez l'écran de
 consentement OAuth. Les identifiants « Application Web » et URL de rappel du PDF
@@ -85,6 +96,24 @@ Après avoir renseigné `.env` et les accès Google :
 python main.py
 ```
 
+Une interface graphique permet aussi de configurer les services et de lancer le
+scénario sans passer par le terminal :
+
+```powershell
+py gui_app.py
+```
+
+Le tableau de bord propose un mode Mock sans appel API ni création de ressource
+distante. Les formulaires enregistrent leurs valeurs dans `.env`; les clés
+secrètes y sont masquées dans l’interface.
+Dans l’onglet « Exécution », l’intervalle `PUBLISH_INTERVAL_MINUTES` est éditable
+et enregistré dans `.env` au démarrage de l’automatisation. Le bouton de
+planification lance/arrête `scheduler.py`; « Publier maintenant » exécute
+`main.py --json` une fois. Le mode Mock ne concerne que cette exécution manuelle.
+Les sorties sont affichées en direct et la fermeture de l’interface demande un
+arrêt propre au planificateur. `python-dotenv` est installé via
+`pip install -r requirements.txt`.
+
 Pour afficher le résultat structuré :
 
 ```bash
@@ -93,6 +122,35 @@ python main.py --json
 
 Le scénario s'arrête explicitement à la première erreur API. Si aucune ligne ne
 correspond aux filtres, il se termine normalement sans créer d'article.
+Attention : une exécution réelle avec `BLOGGER_POST_STATUS=LIVE` rend l'article
+public immédiatement. Pour tester sans publier, utilisez `--mock` ou définissez
+`BLOGGER_POST_STATUS=DRAFT` dans `.env`.
+
+## Planification automatique
+
+Le planificateur charge `.env` sans écraser les variables déjà présentes dans
+l'environnement et lance le pipeline tout de suite, puis à l'intervalle défini
+par `PUBLISH_INTERVAL_MINUTES` (60 minutes par défaut). Si une exécution dépasse
+un intervalle, les occurrences manquées sont ignorées; aucun second processus
+n'est lancé en parallèle. `SIGINT`, `SIGTERM` et `Ctrl+C` arrêtent proprement le
+planificateur et son processus enfant.
+
+En développement :
+
+```bash
+python scheduler.py
+```
+
+En production avec `nohup` :
+
+```bash
+nohup python scheduler.py >> scheduler.log 2>&1 &
+```
+
+Pour un service `systemd`, configurez au minimum `WorkingDirectory`,
+`ExecStart=/chemin/vers/venv/bin/python /chemin/vers/projet/scheduler.py` et
+`Restart=on-failure`; fournissez les variables d'environnement nécessaires via
+un fichier protégé ou l'environnement du service.
 
 ## Tester les modules séparément
 
@@ -111,12 +169,60 @@ Pour exercer une étape réelle indépendamment, appelez `python main.py --modul
 sans `--mock`; les données d'exemple conviennent aux étapes 2 à 7, tandis que le
 module 1 lit le tableur configuré. Le mode réel nécessite les autorisations et
 les clés appropriées et peut créer des documents ou brouillons.
+Le module 6 peut être testé sans accès réseau avec
+`python main.py --module blogger_post --mock --json`.
+
+## Client HTTP Blogger autonome
+
+Le module `modules/http_blogger_published_url.py` lit uniquement
+`modules/.env.http_blogger` (ou le chemin passé avec `--env-path`), sans charger
+ni modifier l'environnement du pipeline. Copiez
+`modules/.env.http_blogger.example` vers ce fichier dédié et renseignez les
+paramètres OAuth et l'ID du blog. Le fichier réel est ignoré par Git.
+`HTTP_BLOGGER_CLIENT_ID` et `HTTP_BLOGGER_CLIENT_SECRET` identifient l'application,
+mais ne sont pas eux-mêmes des jetons d'accès : Make masque la connexion OAuth
+derrière son écran de consentement et conserve les jetons pour ses requêtes.
+Un script Python doit disposer d'un `access_token`, d'un `refresh_token`, ou
+échanger un code OAuth à usage unique pour en obtenir. Le module sait utiliser
+un access token, renouveler celui-ci avec un refresh token après HTTP 401, et
+échanger `HTTP_BLOGGER_AUTH_CODE` si le fichier ne contient encore aucun jeton.
+Les jetons échangés/renouvelés sont sauvegardés dans le fichier dédié. Aucun
+paramètre `key` n'est ajouté à l'URL; le GET utilise `Authorization: Bearer`.
+
+Pour obtenir les jetons, vérifiez d'abord que le `HTTP_BLOGGER_REDIRECT_URI`
+est enregistré dans la configuration du client OAuth Google et que le type de
+client permet ce redirect URI. Générez l'URL de consentement, ouvrez-la dans un
+navigateur avec le compte ayant accès au blog, puis récupérez le paramètre
+`code` présent dans l'URL de redirection. Le code est à usage unique :
+
+```powershell
+python modules/http_blogger_published_url.py --auth-url
+python modules/http_blogger_published_url.py --exchange-code
+# Le second appel demande le code sans l'afficher à l'écran.
+python modules/http_blogger_published_url.py POST_ID --mock
+python modules/http_blogger_published_url.py POST_ID --blog-id BLOG_ID
+python main.py --json
+```
+
+Le résultat du module comprend `publishedURL` (et son alias `url`), `status`,
+`post_id`, `blog_id`, `http_status`, `lookup_status` et la réponse brute `raw`.
+Le pipeline appelle déjà ce module après la création Blogger et transmet
+`publishedURL` ainsi que le statut au module Google Sheets : l'URL est écrite
+en colonne G lorsqu'elle est disponible; une URL absente (par exemple pour un
+brouillon) ne vide pas la cellule existante. `HTTP_BLOGGER_BLOG_ID` doit viser
+le même blog que `BLOGGER_BLOG_ID`; les credentials et jetons du client HTTP
+restent indépendants de ceux utilisés par les autres étapes du pipeline.
 
 ## Notes de fidélité
 
 - Le pipeline principal suit : Sheets → Gemini → Unsplash → Google Docs →
-  brouillon Blogger → mise à jour Sheets. Le GET Blogger est réservé aux posts
-  publiés et peut être lancé séparément avec le module 6.
+  création Blogger → GET Blogger → mise à jour Sheets. Par défaut, le post est
+  publié en direct et son URL va en G; avec `BLOGGER_POST_STATUS=DRAFT`, la
+  colonne F reçoit `Brouillon` et G reste inchangée. Si un GET d'un post LIVE
+  renvoie encore 404 après les reprises, le résultat passe à `pending`, F reçoit
+  `Publication en attente`, G n'est pas écrasée et le détail est dans
+  `blogger_error`; `blogger_status` conserve le statut demandé/créé et
+  `blogger_lookup_status` indique l'état de la lecture HTTP.
 - Le filtre renvoie A à H et `__ROW_NUMBER__`, avec limite 1 et tri croissant.
 - Les colonnes source sont A=Continent, B=Destination, C=Thème éditorial,
   D=Titre, E=Angle suggéré, F=Status, G=Published URL et H=PartageFB.
