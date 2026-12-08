@@ -44,7 +44,15 @@ Copiez `.env.example` vers `.env` (un `.env` à placeholders est fourni) et comp
 | `BLOGGER_BLOG_ID` | Identifiant du blog Traveling; valeur du scénario déjà préremplie. |
 | `BLOGGER_POST_STATUS` | `LIVE` (par défaut) publie l'article immédiatement; utiliser `DRAFT` pour le garder privé. |
 | `BLOGGER_HTTP_TIMEOUT` / `BLOGGER_HTTP_RETRIES` | Délai maximal en secondes (40 par défaut) et nombre de reprises (2 par défaut) pour le GET Blogger. |
+| `PUBLISH_INTERVAL_MINUTES` | Intervalle entre les lancements de l'automatisation par `scheduler.py` (60 minutes par défaut; valeur minimale : 1). |
 | `GOOGLE_TOKEN_FILE` | Chemin du jeton OAuth utilisateur sauvegardé après le premier consentement. |
+
+La génération d'article utilise `gemini-3.5-flash-lite` en premier. En cas de
+HTTP 429/503 ou d'un quota signalé en HTTP 403, elle essaie dans l'ordre
+`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`,
+`gemini-3.5-flash-lite`, puis `gemini-3.1-flash-lite` (sans répéter le modèle
+principal). Les erreurs temporaires HTTP 500/502/504 conservent leurs reprises
+avec délai croissant.
 
 Activez les API correspondantes dans Google Cloud et configurez l'écran de
 consentement OAuth. Les identifiants « Application Web » et URL de rappel du PDF
@@ -98,6 +106,13 @@ py gui_app.py
 Le tableau de bord propose un mode Mock sans appel API ni création de ressource
 distante. Les formulaires enregistrent leurs valeurs dans `.env`; les clés
 secrètes y sont masquées dans l’interface.
+Dans l’onglet « Exécution », l’intervalle `PUBLISH_INTERVAL_MINUTES` est éditable
+et enregistré dans `.env` au démarrage de l’automatisation. Le bouton de
+planification lance/arrête `scheduler.py`; « Publier maintenant » exécute
+`main.py --json` une fois. Le mode Mock ne concerne que cette exécution manuelle.
+Les sorties sont affichées en direct et la fermeture de l’interface demande un
+arrêt propre au planificateur. `python-dotenv` est installé via
+`pip install -r requirements.txt`.
 
 Pour afficher le résultat structuré :
 
@@ -110,6 +125,32 @@ correspond aux filtres, il se termine normalement sans créer d'article.
 Attention : une exécution réelle avec `BLOGGER_POST_STATUS=LIVE` rend l'article
 public immédiatement. Pour tester sans publier, utilisez `--mock` ou définissez
 `BLOGGER_POST_STATUS=DRAFT` dans `.env`.
+
+## Planification automatique
+
+Le planificateur charge `.env` sans écraser les variables déjà présentes dans
+l'environnement et lance le pipeline tout de suite, puis à l'intervalle défini
+par `PUBLISH_INTERVAL_MINUTES` (60 minutes par défaut). Si une exécution dépasse
+un intervalle, les occurrences manquées sont ignorées; aucun second processus
+n'est lancé en parallèle. `SIGINT`, `SIGTERM` et `Ctrl+C` arrêtent proprement le
+planificateur et son processus enfant.
+
+En développement :
+
+```bash
+python scheduler.py
+```
+
+En production avec `nohup` :
+
+```bash
+nohup python scheduler.py >> scheduler.log 2>&1 &
+```
+
+Pour un service `systemd`, configurez au minimum `WorkingDirectory`,
+`ExecStart=/chemin/vers/venv/bin/python /chemin/vers/projet/scheduler.py` et
+`Restart=on-failure`; fournissez les variables d'environnement nécessaires via
+un fichier protégé ou l'environnement du service.
 
 ## Tester les modules séparément
 

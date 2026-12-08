@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import queue
+import re
+import subprocess
+import sys
 import threading
-from contextlib import redirect_stderr, redirect_stdout
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -159,36 +161,15 @@ def _usable(value: str | None) -> bool:
     return bool(normalized) and not normalized.startswith(("VOTRE_", "A_REMPLIR"))
 
 
-class QueueWriter:
-    """Redirige une sortie texte vers la file de messages de l’interface."""
-
-    def __init__(self, target: queue.Queue, prefix: str = "") -> None:
-        self.target = target
-        self.prefix = prefix
-
-    def write(self, text: str) -> int:
-        for line in text.splitlines():
-            if line.strip():
-                self.target.put(f"{self.prefix}{line}")
-        return len(text)
-
-    def flush(self) -> None:
-        return None
-
-
-class QueueLogHandler(logging.Handler):
-    """Envoie les enregistrements Python vers la file consommée par Tkinter."""
-
-    def __init__(self, target: queue.Queue) -> None:
-        super().__init__()
-        self.target = target
-        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s  %(message)s"))
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            self.target.put(self.format(record))
-        except Exception:
-            self.handleError(record)
+def parse_publish_interval(value: str) -> int:
+    """Valide un nombre entier positif de minutes."""
+    normalized = value.strip()
+    if not re.fullmatch(r"[0-9]+", normalized):
+        raise ValueError("L’intervalle doit être un nombre entier de minutes.")
+    interval = int(normalized)
+    if interval < 1:
+        raise ValueError("L’intervalle doit être supérieur ou égal à 1 minute.")
+    return interval
 
 
 class ScenarioApp:
@@ -205,10 +186,18 @@ class ScenarioApp:
         self.secret_visibility: dict[str, bool] = {}
         self.page_buttons: list[ttk.Button] = []
         self.running = False
+        self.process: subprocess.Popen | None = None
+        self.process_kind: str | None = None
+        self.closing = False
+        self.stop_requested = False
+        self.next_publication_at: float | None = None
+        self.scheduler_error: str | None = None
+        self.no_rows_result = False
 
         self._configure_style()
         self._load_values()
         self._build_layout()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._drain_queues)
 
     def _configure_style(self) -> None:
@@ -315,6 +304,10 @@ class ScenarioApp:
 
     def _load_values(self) -> None:
         saved = dotenv_values(ENV_FILE)
+        interval = os.environ.get("PUBLISH_INTERVAL_MINUTES")
+        if interval is None:
+            interval = saved.get("PUBLISH_INTERVAL_MINUTES")
+        self.interval_var = tk.StringVar(value=str(interval or "60"))
         for key, spec in FIELD_SPECS.items():
             value = os.environ.get(key)
             if value is None:
@@ -467,10 +460,32 @@ class ScenarioApp:
 
         launch_card = ttk.Frame(parent, style="Card.TFrame", padding=(16, 14))
         launch_card.pack(fill="x", pady=(0, 16))
+        interval_row = ttk.Frame(launch_card, style="Card.TFrame")
+        interval_row.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            interval_row,
+            text="Intervalle de publication (minutes)",
+            style="FieldLabel.TLabel",
+        ).pack(side="left")
+        self.interval_input = ttk.Spinbox(
+            interval_row,
+            from_=1,
+            to=1000000,
+            increment=1,
+            textvariable=self.interval_var,
+            width=10,
+        )
+        self.interval_input.pack(side="left", padx=(10, 0))
+        ttk.Label(
+            interval_row,
+            text="La planification lance une exécution réelle immédiatement.",
+            style="Help.TLabel",
+        ).pack(side="left", padx=(12, 0))
+
         self.mock_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             launch_card,
-            text="Mode Test / Mock (aucun appel API, aucune ressource distante créée)",
+            text="Mode Test / Mock pour « Publier maintenant » (aucun appel API)",
             variable=self.mock_var,
         ).pack(anchor="w")
 
@@ -478,15 +493,21 @@ class ScenarioApp:
         controls.pack(fill="x", pady=(12, 0))
         self.run_button = ttk.Button(
             controls,
-            text="Lancer le scénario",
+            text="Publier maintenant",
             style="Primary.TButton",
-            command=self._start_pipeline,
+            command=self._start_manual,
         )
         self.run_button.pack(side="left")
+        self.automation_button = ttk.Button(
+            controls,
+            text="Lancer l’automatisation",
+            command=self._toggle_automation,
+        )
+        self.automation_button.pack(side="left", padx=(8, 0))
         ttk.Button(controls, text="Effacer les logs", command=self._clear_logs).pack(
             side="left", padx=(8, 0)
         )
-        self.status_var = tk.StringVar(value="Prêt — le mode Mock est activé.")
+        self.status_var = tk.StringVar(value="Inactif — le mode Mock est activé.")
         ttk.Label(
             controls,
             textvariable=self.status_var,
@@ -624,7 +645,28 @@ class ScenarioApp:
             return False
         return True
 
-    def _start_pipeline(self) -> None:
+    def _save_interval(self, interval: int) -> bool:
+        value = str(interval)
+        try:
+            set_key(
+                str(ENV_FILE),
+                "PUBLISH_INTERVAL_MINUTES",
+                value,
+                quote_mode="never",
+                encoding="utf-8",
+            )
+        except (OSError, PermissionError, UnicodeError) as error:
+            messagebox.showerror(
+                "Enregistrement impossible",
+                f"L’intervalle n’a pas pu être enregistré dans .env :\n{error}",
+                parent=self.root,
+            )
+            return False
+        os.environ["PUBLISH_INTERVAL_MINUTES"] = value
+        self.interval_var.set(value)
+        return True
+
+    def _start_manual(self) -> None:
         if self.running:
             return
         mock = self.mock_var.get()
@@ -633,44 +675,156 @@ class ScenarioApp:
         if not self._save_fields(FIELD_SPECS.keys()):
             return
 
-        self.running = True
-        self.run_button.configure(state="disabled")
-        self.status_var.set("En cours…")
-        self.progress.start(12)
-        self.notebook.select(len(FORM_PAGES))
-        self._append_log(
-            "Démarrage en mode Mock." if mock else "Démarrage du scénario réel."
-        )
-        worker = threading.Thread(
-            target=self._run_pipeline,
-            args=(mock,),
-            name="travel-blogger-pipeline",
-            daemon=True,
-        )
-        worker.start()
+        command = [sys.executable, "main.py", "--json"]
+        if mock:
+            command.append("--mock")
+        self._launch_process("manual", command)
 
-    def _run_pipeline(self, mock: bool) -> None:
-        root_logger = logging.getLogger()
-        previous_level = root_logger.level
-        handler = QueueLogHandler(self.log_queue)
-        root_logger.addHandler(handler)
-        root_logger.setLevel(logging.INFO)
-        result = None
-        error = None
+    def _toggle_automation(self) -> None:
+        if self.process_kind == "automation":
+            self._request_stop()
+            return
+        if self.running:
+            return
+
         try:
-            with redirect_stdout(QueueWriter(self.log_queue, "SORTIE  ")), redirect_stderr(
-                QueueWriter(self.log_queue, "ERREUR  ")
-            ):
-                import main
+            interval = parse_publish_interval(self.interval_var.get())
+        except ValueError as error:
+            messagebox.showwarning(
+                "Intervalle invalide",
+                f"{error}\nSaisissez un nombre entier supérieur ou égal à 1.",
+                parent=self.root,
+            )
+            self.status_var.set("Erreur — intervalle invalide.")
+            return
+        if not self._validate_pipeline(mock=False):
+            return
+        if not self._save_fields(FIELD_SPECS.keys()) or not self._save_interval(interval):
+            return
+        self._launch_process(
+            "automation",
+            [sys.executable, str(PROJECT_ROOT / "scheduler.py"), "--control-stdin"],
+        )
 
-                result = main.run_pipeline(mock=mock)
-        except Exception as caught:
-            error = caught
-            root_logger.exception("Échec du scénario.")
+    def _launch_process(self, kind: str, command: list[str]) -> None:
+        try:
+            self.process = subprocess.Popen(
+                command,
+                cwd=str(PROJECT_ROOT),
+                stdin=subprocess.PIPE if kind == "automation" else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as error:
+            self.process = None
+            self.process_kind = None
+            self.running = False
+            self.status_var.set("Erreur — impossible de démarrer.")
+            self._append_log(f"Erreur de démarrage : {error}")
+            self._update_controls()
+            messagebox.showerror(
+                "Démarrage impossible",
+                f"Le processus n’a pas pu être démarré :\n{error}",
+                parent=self.root,
+            )
+            return
+
+        self.process_kind = kind
+        self.running = True
+        self.stop_requested = False
+        self.no_rows_result = False
+        self.next_publication_at = None
+        self.scheduler_error = None
+        self.notebook.select(len(FORM_PAGES))
+        self.progress.start(12)
+        self._append_log(
+            "Démarrage du planificateur." if kind == "automation"
+            else "Démarrage de la publication immédiate."
+        )
+        self.status_var.set(
+            "Automatisation en cours…" if kind == "automation" else "Publication en cours…"
+        )
+        self._update_controls()
+        threading.Thread(
+            target=self._watch_process,
+            args=(self.process, kind),
+            name=f"travel-blogger-{kind}",
+            daemon=True,
+        ).start()
+
+    def _watch_process(self, process: subprocess.Popen, kind: str) -> None:
+        try:
+            if process.stdout is not None:
+                for line in process.stdout:
+                    self.log_queue.put(f"[{kind.upper()}] {line.rstrip()}")
+        except OSError as error:
+            self.log_queue.put(f"[{kind.upper()}] Erreur de lecture des logs : {error}")
         finally:
-            root_logger.removeHandler(handler)
-            root_logger.setLevel(previous_level)
-            self.result_queue.put((error, result))
+            if process.stdout is not None:
+                process.stdout.close()
+            self.result_queue.put((kind, process.wait()))
+
+    def _request_stop(self) -> None:
+        process = self.process
+        if process is None or self.stop_requested:
+            return
+        if self.process_kind == "automation":
+            self.stop_requested = True
+            try:
+                if process.stdin is not None:
+                    process.stdin.write("STOP\n")
+                    process.stdin.flush()
+                    process.stdin.close()
+                self.status_var.set("Arrêt de l’automatisation en cours…")
+                self._append_log("Commande d’arrêt envoyée au planificateur.")
+            except (OSError, ValueError) as error:
+                self._append_log(f"Impossible d’envoyer la commande d’arrêt : {error}")
+                self.status_var.set("Erreur lors de l’arrêt — consultez les logs.")
+        else:
+            self._terminate_process(process)
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen) -> None:
+        try:
+            process.terminate()
+        except OSError:
+            return
+
+        def wait_then_kill() -> None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+        threading.Thread(target=wait_then_kill, name="travel-blogger-stop", daemon=True).start()
+
+    def _handle_process_log(self, message: str) -> None:
+        if self.process_kind == "manual" and '"status": "no_rows"' in message:
+            self.no_rows_result = True
+        if self.process_kind == "automation":
+            if "Démarrage de main.py --json" in message:
+                self.next_publication_at = None
+                self.scheduler_error = None
+                self.status_var.set("En cours — publication automatique.")
+            elif "Planificateur démarré" in message:
+                self.status_var.set("En cours — première publication.")
+
+            return_code = re.search(r"Code de retour de main\.py\s*:\s*(-?\d+)", message)
+            if return_code:
+                code = int(return_code.group(1))
+                self.scheduler_error = None if code == 0 else f"Erreur (code {code})"
+
+            next_run = re.search(
+                r"Prochaine exécution dans ([0-9]+(?:\.[0-9]+)?) seconde",
+                message,
+            )
+            if next_run:
+                self.next_publication_at = time.monotonic() + float(next_run.group(1))
 
     def _drain_queues(self) -> None:
         while True:
@@ -678,33 +832,85 @@ class ScenarioApp:
                 message = self.log_queue.get_nowait()
             except queue.Empty:
                 break
+            self._handle_process_log(message)
             self._append_log(message)
 
         try:
-            error, result = self.result_queue.get_nowait()
+            kind, return_code = self.result_queue.get_nowait()
         except queue.Empty:
             pass
         else:
+            self.process = None
+            self.process_kind = None
             self.running = False
+            self.next_publication_at = None
             self.progress.stop()
-            self.run_button.configure(state="normal")
-            if error is not None:
-                self.status_var.set("Erreur")
-                messagebox.showerror(
-                    "Échec du scénario",
-                    f"Le pipeline a rencontré une erreur :\n{error}",
-                    parent=self.root,
+            self._update_controls()
+            if self.closing:
+                self.root.destroy()
+                return
+            if kind == "automation":
+                self.status_var.set(
+                    "Inactif" if return_code == 0 else f"Erreur — planificateur ({return_code})."
                 )
-            elif result and result.get("status") == "no_rows":
-                self.status_var.set("Terminé — aucune ligne admissible.")
             else:
-                self.status_var.set("Succès")
-                messagebox.showinfo(
-                    "Scénario terminé",
-                    "Le scénario s’est terminé avec succès.",
-                    parent=self.root,
+                if return_code == 0 and self.no_rows_result:
+                    self.status_var.set("Terminé — aucune ligne admissible.")
+                else:
+                    self.status_var.set(
+                        "Terminé" if return_code == 0
+                        else f"Erreur — code de retour {return_code}."
+                    )
+
+        if self.running and self.process_kind == "automation" and self.next_publication_at:
+            remaining = max(0, int(self.next_publication_at - time.monotonic() + 0.999))
+            minutes, seconds = divmod(remaining, 60)
+            countdown = f"{minutes} min {seconds:02d} s"
+            if self.scheduler_error:
+                self.status_var.set(
+                    f"{self.scheduler_error} — prochaine tentative dans {countdown}."
                 )
+            else:
+                self.status_var.set(f"Prochaine publication dans {countdown}.")
+        if self.closing:
+            self.root.after(100, self._drain_queues)
+            return
         self.root.after(100, self._drain_queues)
+
+    def _update_controls(self) -> None:
+        self.interval_input.configure(state="disabled" if self.running else "normal")
+        if self.closing:
+            self.run_button.configure(state="disabled")
+            self.automation_button.configure(state="disabled")
+        elif self.process_kind == "automation":
+            self.run_button.configure(state="disabled")
+            self.automation_button.configure(
+                text="Arrêter l’automatisation",
+                state="normal",
+            )
+        elif self.running:
+            self.run_button.configure(state="disabled")
+            self.automation_button.configure(
+                text="Lancer l’automatisation",
+                state="disabled",
+            )
+        else:
+            self.run_button.configure(state="normal")
+            self.automation_button.configure(
+                text="Lancer l’automatisation",
+                state="normal",
+            )
+
+    def _on_close(self) -> None:
+        if self.process is None:
+            self.root.destroy()
+            return
+        self.closing = True
+        self._update_controls()
+        if self.process_kind == "automation":
+            self._request_stop()
+        else:
+            self._terminate_process(self.process)
 
     def _append_log(self, message: str) -> None:
         self.log_text.configure(state="normal")

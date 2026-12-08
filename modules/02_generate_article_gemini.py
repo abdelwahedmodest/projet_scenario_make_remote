@@ -1,12 +1,23 @@
 """Module 2 : génère l'article anglais en HTML avec l'API Gemini."""
 # Les imports fournissent le client HTTP, les données requises et les paramètres.
+import logging
 import time
 
 import requests
 from modules.common import require_text, setting
 
+LOGGER = logging.getLogger(__name__)
+
 # Le modèle suit exactement celui déclaré dans le blueprint Make.
 MODEL_NAME = "gemini-3.5-flash-lite"
+# L'ordre des modèles de secours privilégie les modèles rapides avant les autres.
+FALLBACK_MODELS = (
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
 # L'instruction système impose un HTML de blog propre, sans document HTML complet.
 SYSTEM_INSTRUCTION = (
     "Tu es un rédacteur web expert en tourisme et voyage. Tu écris des articles "
@@ -36,6 +47,16 @@ def build_prompt(row: dict) -> str:
     )
 
 
+def is_quota_or_capacity_error(response: requests.Response) -> bool:
+    """Identifie les réponses indiquant une saturation ou un quota épuisé."""
+    if response.status_code in {429, 503}:
+        return True
+    if response.status_code != 403:
+        return False
+    error_text = response.text.lower()
+    return "quota" in error_text or "resource_exhausted" in error_text
+
+
 def generate_article(row: dict, mock: bool = False) -> str:
     """Demande à Gemini un article et renvoie uniquement son contenu textuel."""
     # Le prompt est aussi validé en mode simulé pour vérifier les données d'entrée.
@@ -49,25 +70,45 @@ def generate_article(row: dict, mock: bool = False) -> str:
         )
     # La clé API est conservée dans .env et jamais inscrite dans le code source.
     api_key = setting("GEMINI_API_KEY")
-    # Le point d'accès REST correspond à l'API Gemini generateContent.
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
     # La requête contient l'instruction système et le prompt utilisateur séparément.
     request_data = {
         "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "text/plain"},
     }
-    # Les indisponibilités transitoires sont réessayées avec un délai croissant.
-    for attempt in range(4):
-        response = requests.post(
-            endpoint,
-            headers={"x-goog-api-key": api_key},
-            json=request_data,
-            timeout=120,
+    # Le modèle principal est suivi des secours, sans le répéter dans la séquence.
+    models = [MODEL_NAME] + [model for model in FALLBACK_MODELS if model != MODEL_NAME]
+    for model_index, model in enumerate(models):
+        endpoint = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
         )
-        if response.status_code not in {429, 500, 502, 503, 504} or attempt == 3:
+        # Une saturation déclenche immédiatement le modèle suivant; les autres
+        # erreurs temporaires conservent les reprises avec délai croissant.
+        for attempt in range(4):
+            response = requests.post(
+                endpoint,
+                headers={"x-goog-api-key": api_key},
+                json=request_data,
+                timeout=120,
+            )
+            if is_quota_or_capacity_error(response):
+                break
+            if response.status_code not in {500, 502, 504} or attempt == 3:
+                break
+            time.sleep(2 ** attempt)
+
+        if response.ok:
             break
-        time.sleep(2 ** attempt)
+        if not is_quota_or_capacity_error(response) or model_index == len(models) - 1:
+            response.raise_for_status()
+        # Le journal indique le modèle indisponible, sans exposer la clé API.
+        LOGGER.warning(
+            "Gemini %s saturé ou quota atteint (HTTP %s); essai avec %s.",
+            model,
+            response.status_code,
+            models[model_index + 1],
+        )
     # Les erreurs HTTP sont remontées avec le corps utile au diagnostic.
     response.raise_for_status()
     # La réponse JSON doit contenir au moins une partie texte.
