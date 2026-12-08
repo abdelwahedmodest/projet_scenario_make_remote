@@ -10,14 +10,16 @@ LOGGER = logging.getLogger(__name__)
 
 # Le modèle suit exactement celui déclaré dans le blueprint Make.
 MODEL_NAME = "gemini-3.5-flash-lite"
-# L'ordre des modèles de secours privilégie les modèles rapides avant les autres.
+# Les modèles Flash disponibles sont privilégiés aux modèles expérimentaux.
 FALLBACK_MODELS = (
-    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
 )
+MAX_MODEL_PASSES = 3
+RETRY_BACKOFF_SECONDS = (5, 15)
 # L'instruction système impose un HTML de blog propre, sans document HTML complet.
 SYSTEM_INSTRUCTION = (
     "Tu es un rédacteur web expert en tourisme et voyage. Tu écris des articles "
@@ -47,9 +49,9 @@ def build_prompt(row: dict) -> str:
     )
 
 
-def is_quota_or_capacity_error(response: requests.Response) -> bool:
-    """Identifie les réponses indiquant une saturation ou un quota épuisé."""
-    if response.status_code in {429, 503}:
+def is_retryable_response(response: requests.Response) -> bool:
+    """Identifie les réponses temporaires ou les quotas épuisés."""
+    if response.status_code in {429, 500, 502, 503, 504}:
         return True
     if response.status_code != 403:
         return False
@@ -78,38 +80,59 @@ def generate_article(row: dict, mock: bool = False) -> str:
     }
     # Le modèle principal est suivi des secours, sans le répéter dans la séquence.
     models = [MODEL_NAME] + [model for model in FALLBACK_MODELS if model != MODEL_NAME]
-    for model_index, model in enumerate(models):
-        endpoint = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent"
-        )
-        # Une saturation déclenche immédiatement le modèle suivant; les autres
-        # erreurs temporaires conservent les reprises avec délai croissant.
-        for attempt in range(4):
-            response = requests.post(
-                endpoint,
-                headers={"x-goog-api-key": api_key},
-                json=request_data,
-                timeout=120,
+    last_failure = None
+    response = None
+    for pass_index in range(MAX_MODEL_PASSES):
+        for model in models:
+            endpoint = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent"
             )
-            if is_quota_or_capacity_error(response):
-                break
-            if response.status_code not in {500, 502, 504} or attempt == 3:
-                break
-            time.sleep(2 ** attempt)
+            try:
+                current_response = requests.post(
+                    endpoint,
+                    headers={"x-goog-api-key": api_key},
+                    json=request_data,
+                    timeout=(10, 60),
+                )
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
+                last_failure = error
+                LOGGER.warning(
+                    "Gemini %s indisponible (%s); passage au modèle suivant.",
+                    model,
+                    type(error).__name__,
+                )
+                continue
 
-        if response.ok:
+            if current_response.ok:
+                response = current_response
+                break
+            if not is_retryable_response(current_response):
+                current_response.raise_for_status()
+
+            last_failure = current_response
+            LOGGER.warning(
+                "Gemini %s indisponible temporairement (HTTP %s); passage au modèle suivant.",
+                model,
+                current_response.status_code,
+            )
+
+        if response is not None:
             break
-        if not is_quota_or_capacity_error(response) or model_index == len(models) - 1:
-            response.raise_for_status()
-        # Le journal indique le modèle indisponible, sans exposer la clé API.
-        LOGGER.warning(
-            "Gemini %s saturé ou quota atteint (HTTP %s); essai avec %s.",
-            model,
-            response.status_code,
-            models[model_index + 1],
-        )
-    # Les erreurs HTTP sont remontées avec le corps utile au diagnostic.
+        if pass_index < MAX_MODEL_PASSES - 1:
+            delay = RETRY_BACKOFF_SECONDS[pass_index]
+            LOGGER.warning(
+                "Tous les modèles Gemini sont indisponibles; nouvelle passe dans %s s.",
+                delay,
+            )
+            time.sleep(delay)
+
+    if response is None:
+        if isinstance(last_failure, requests.Response):
+            last_failure.raise_for_status()
+        if last_failure is not None:
+            raise last_failure
+        raise RuntimeError("Aucune réponse reçue des modèles Gemini.")
     response.raise_for_status()
     # La réponse JSON doit contenir au moins une partie texte.
     payload = response.json()

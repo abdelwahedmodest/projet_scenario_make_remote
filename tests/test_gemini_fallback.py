@@ -1,7 +1,7 @@
 import importlib
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import requests
 
@@ -43,7 +43,7 @@ class GeminiFallbackTests(unittest.TestCase):
 
         self.assertEqual(article, "<p>Article</p>")
         self.assertIn("/models/gemini-3.5-flash-lite:", post.call_args_list[0].args[0])
-        self.assertIn("/models/gemini-4-hydrogen:", post.call_args_list[1].args[0])
+        self.assertIn("/models/gemini-3.8-flash:", post.call_args_list[1].args[0])
 
     @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.requests, "post")
@@ -60,7 +60,55 @@ class GeminiFallbackTests(unittest.TestCase):
             gemini.generate_article(self.row)
 
         self.assertEqual(post.call_count, 2)
-        self.assertIn("/models/gemini-4-hydrogen:", post.call_args_list[1].args[0])
+        self.assertIn("/models/gemini-3.8-flash:", post.call_args_list[1].args[0])
+
+    @patch.object(gemini, "setting", return_value="test-key")
+    @patch.object(gemini.requests, "post")
+    def test_timeout_switches_model_and_uses_shorter_timeout(self, post, _setting):
+        post.side_effect = [
+            requests.exceptions.ReadTimeout("read timed out"),
+            _response(
+                200,
+                {"candidates": [{"content": {"parts": [{"text": "<p>Article</p>"}]}}]},
+            ),
+        ]
+
+        with self.assertLogs(gemini.LOGGER, level="WARNING"):
+            article = gemini.generate_article(self.row)
+
+        self.assertEqual(article, "<p>Article</p>")
+        self.assertEqual(post.call_args_list[0].kwargs["timeout"], (10, 60))
+        self.assertIn("/models/gemini-3.8-flash:", post.call_args_list[1].args[0])
+
+    @patch.object(gemini, "setting", return_value="test-key")
+    @patch.object(gemini.time, "sleep")
+    @patch.object(gemini.requests, "post")
+    def test_full_model_pass_retries_after_all_models_return_503(
+        self, post, sleep, _setting
+    ):
+        model_count = len(
+            [gemini.MODEL_NAME]
+            + [model for model in gemini.FALLBACK_MODELS if model != gemini.MODEL_NAME]
+        )
+        unavailable_responses = [
+            _response(503, {"error": {"message": "Service unavailable"}})
+            for _ in range(model_count)
+        ]
+        post.side_effect = [
+            *unavailable_responses,
+            _response(
+                200,
+                {"candidates": [{"content": {"parts": [{"text": "<p>Article</p>"}]}}]},
+            ),
+        ]
+
+        with self.assertLogs(gemini.LOGGER, level="WARNING"):
+            article = gemini.generate_article(self.row)
+
+        self.assertEqual(article, "<p>Article</p>")
+        self.assertEqual(post.call_count, model_count + 1)
+        self.assertEqual(sleep.call_args_list, [call(5)])
+        self.assertIn("/models/gemini-3.5-flash-lite:", post.call_args_list[-1].args[0])
 
 
 if __name__ == "__main__":
