@@ -1,6 +1,7 @@
 """Fonctions partagées pour la configuration, OAuth et les appels Google."""
 # Les imports ci-dessous fournissent l'accès aux variables d'environnement et aux fichiers.
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 
 # Le chemin racine permet de trouver .env même si le programme est lancé ailleurs.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROFILE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 # Les scopes autorisent Sheets, Drive, Docs et l'API Blogger.
 GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -21,8 +23,31 @@ GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/documents",
     "https://www.googleapis.com/auth/blogger",
 ]
-# Les variables déclarées dans .env deviennent accessibles via os.environ.
-load_dotenv(PROJECT_ROOT / ".env")
+
+
+def load_profile_environment(profile: str | None = None) -> Path:
+    """Charge le fichier d'environnement du profil actif, ou .env par défaut."""
+    selected_profile = profile if profile is not None else os.getenv("BLOG_PROFILE")
+    if selected_profile:
+        if not PROFILE_NAME_PATTERN.fullmatch(selected_profile):
+            raise ValueError(
+                "Nom de profil invalide; utilisez uniquement lettres, chiffres, "
+                "tirets ou tirets bas."
+            )
+        env_file = PROJECT_ROOT / f".env.{selected_profile}"
+        if not env_file.is_file():
+            raise FileNotFoundError(
+                f"Profil Blogger « {selected_profile} » introuvable : "
+                f"le fichier {env_file.name} n'existe pas."
+            )
+    else:
+        env_file = PROJECT_ROOT / ".env"
+
+    load_dotenv(env_file, override=False)
+    return env_file
+
+
+ENV_FILE = load_profile_environment()
 
 
 def setting(name: str, default: str = "") -> str:
@@ -31,7 +56,9 @@ def setting(name: str, default: str = "") -> str:
     value = os.getenv(name, default).strip()
     # Une valeur de type VOTRE_... est un rappel de configuration, pas un secret utilisable.
     if not value or value.startswith("VOTRE_") or value.startswith("A_REMPLIR"):
-        raise ValueError(f"Configuration manquante ou placeholder pour {name} dans .env")
+        raise ValueError(
+            f"Configuration manquante ou placeholder pour {name} dans {ENV_FILE.name}"
+        )
     # La valeur validée est fournie au module appelant.
     return value
 

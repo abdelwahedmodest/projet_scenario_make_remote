@@ -1,51 +1,82 @@
-name: Publish Travel blog
+name: Publish blogs
 
 on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Blog à publier
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - travel
+          - automaintenance
 
 permissions:
   contents: read
 
-concurrency:
-  group: travel-blog-publication
-  cancel-in-progress: false
-
 jobs:
   publish:
+    name: Publish ${{ matrix.profile }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: blog-publication-${{ matrix.profile }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: travel
+            secret_prefix: TRAVEL
+          - profile: automaintenance
+            secret_prefix: AUTOMAINTENANCE
     env:
+      BLOG_PROFILE: ${{ matrix.profile }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
       GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
       GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
       GOOGLE_TOKEN_FILE: token.json
-      GOOGLE_SHEETS_ID: ${{ vars.GOOGLE_SHEETS_ID || '1b6nBNpwBkSod-cgCm4ibDtKx6n33V80oqw9xP5DJsNM' }}
-      GOOGLE_SHEET_NAME: ${{ vars.GOOGLE_SHEET_NAME || 'Articles' }}
-      GOOGLE_DRIVE_FOLDER_ID: ${{ vars.GOOGLE_DRIVE_FOLDER_ID || '10h6wxp52QjoMFJe0tGfc1h5l9G_R2iOz' }}
-      BLOGGER_BLOG_ID: ${{ vars.BLOGGER_BLOG_ID || '7160275187958094436' }}
-      BLOGGER_POST_STATUS: ${{ vars.BLOGGER_POST_STATUS || 'LIVE' }}
+      GOOGLE_SHEETS_ID: ${{ secrets[format('{0}_SHEET_ID', matrix.secret_prefix)] }}
+      GOOGLE_SHEET_NAME: ${{ secrets[format('{0}_SHEET_NAME', matrix.secret_prefix)] }}
+      GOOGLE_DRIVE_FOLDER_ID: ${{ secrets[format('{0}_DRIVE_FOLDER_ID', matrix.secret_prefix)] }}
+      BLOGGER_BLOG_ID: ${{ secrets[format('{0}_BLOG_ID', matrix.secret_prefix)] }}
+      BLOGGER_POST_STATUS: ${{ secrets[format('{0}_BLOGGER_POST_STATUS', matrix.secret_prefix)] || 'LIVE' }}
       BLOGGER_HTTP_TIMEOUT: "40"
       BLOGGER_HTTP_RETRIES: "2"
+      PUBLISH_INTERVAL_MINUTES: "60"
       PYTHONUNBUFFERED: "1"
       PYTHONIOENCODING: utf-8
 
     steps:
+      - name: Select requested blog
+        id: selection
+        env:
+          REQUESTED_PROFILE: ${{ github.event.inputs.profile || 'all' }}
+        run: |
+          if [ "$REQUESTED_PROFILE" = "all" ] || [ "$REQUESTED_PROFILE" = "$BLOG_PROFILE" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check out default branch
+        if: steps.selection.outputs.run == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: steps.selection.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
-
       - name: Restore Google and Blogger credentials
+        if: steps.selection.outputs.run == 'true'
         env:
           GOOGLE_TOKEN_JSON_BASE64: ${{ secrets.GOOGLE_TOKEN_JSON_BASE64 }}
           GOOGLE_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON_BASE64 }}
@@ -67,8 +98,43 @@ jobs:
             printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON_BASE64" | base64 --decode > service-account.json
             python -m json.tool service-account.json > /dev/null
             chmod 600 service-account.json
-            echo "GOOGLE_SERVICE_ACCOUNT_FILE=service-account.json" >> "$GITHUB_ENV"
           fi
 
-      - name: Run article publication pipeline
-        run: python main.py
+      - name: Create profile environment file
+        if: steps.selection.outputs.run == 'true'
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          : "${GEMINI_API_KEY:?Add GEMINI_API_KEY to repository secrets}"
+          : "${UNSPLASH_ACCESS_KEY:?Add UNSPLASH_ACCESS_KEY to repository secrets}"
+          : "${GOOGLE_SHEETS_ID:?Add ${BLOG_PROFILE}_SHEET_ID to repository secrets}"
+          : "${GOOGLE_SHEET_NAME:?Add ${BLOG_PROFILE}_SHEET_NAME to repository secrets}"
+          : "${GOOGLE_DRIVE_FOLDER_ID:?Add ${BLOG_PROFILE}_DRIVE_FOLDER_ID to repository secrets}"
+          : "${BLOGGER_BLOG_ID:?Add ${BLOG_PROFILE}_BLOG_ID to repository secrets}"
+
+          profile_env=".env.${BLOG_PROFILE}"
+          {
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY"
+            printf 'UNSPLASH_ACCESS_KEY=%s\n' "$UNSPLASH_ACCESS_KEY"
+            printf 'GOOGLE_OAUTH_CLIENT_ID=%s\n' "$GOOGLE_OAUTH_CLIENT_ID"
+            printf 'GOOGLE_OAUTH_CLIENT_SECRET=%s\n' "$GOOGLE_OAUTH_CLIENT_SECRET"
+            printf 'GOOGLE_TOKEN_FILE=%s\n' "$GOOGLE_TOKEN_FILE"
+            printf 'GOOGLE_SHEETS_ID=%s\n' "$GOOGLE_SHEETS_ID"
+            printf 'GOOGLE_SHEET_NAME=%s\n' "$GOOGLE_SHEET_NAME"
+            printf 'GOOGLE_DRIVE_FOLDER_ID=%s\n' "$GOOGLE_DRIVE_FOLDER_ID"
+            printf 'BLOGGER_BLOG_ID=%s\n' "$BLOGGER_BLOG_ID"
+            printf 'BLOGGER_POST_STATUS=%s\n' "$BLOGGER_POST_STATUS"
+            printf 'BLOGGER_HTTP_TIMEOUT=%s\n' "$BLOGGER_HTTP_TIMEOUT"
+            printf 'BLOGGER_HTTP_RETRIES=%s\n' "$BLOGGER_HTTP_RETRIES"
+            printf 'PUBLISH_INTERVAL_MINUTES=%s\n' "$PUBLISH_INTERVAL_MINUTES"
+            if [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON_BASE64" ]; then
+              printf 'GOOGLE_SERVICE_ACCOUNT_FILE=%s\n' "service-account.json"
+            fi
+          } > "$profile_env"
+          chmod 600 "$profile_env"
+
+      - name: Run selected blog profile
+        if: steps.selection.outputs.run == 'true'
+        run: ./setup.sh run "$BLOG_PROFILE"

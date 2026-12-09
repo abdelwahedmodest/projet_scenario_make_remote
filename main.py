@@ -5,6 +5,8 @@ import argparse
 import importlib
 # logging affiche une progression uniforme et des erreurs lisibles.
 import logging
+# os transmet le profil choisi aux modules chargés dynamiquement.
+import os
 # sys permet de retourner un code d'échec au shell.
 import sys
 
@@ -32,6 +34,9 @@ def run_pipeline(mock: bool = False) -> dict:
     if not row:
         LOGGER.info("Aucune ligne Articles ne satisfait les filtres; aucune action effectuée.")
         return {"status": "no_rows"}
+    from modules.common import setting
+
+    blog_id = setting("BLOGGER_BLOG_ID", "7160275187958094436")
     # La progression indique le titre ciblé sans afficher les credentials.
     LOGGER.info("Traitement de l'article : %s", row.get("D", ""))
     # Gemini rédige l'article anglais à partir des champs source.
@@ -48,7 +53,10 @@ def run_pipeline(mock: bool = False) -> dict:
     )
     # L'adaptateur 6 appelle le client HTTP autonome et son .env dédié.
     blogger_post = importlib.import_module(MODULES["6"]).run(
-        post_id=post["id"], post_status=post.get("status"), mock=mock
+        post_id=post["id"],
+        post_status=post.get("status"),
+        blog_id=blog_id,
+        mock=mock,
     )
     blogger_status = blogger_post.get("blogger_status") or blogger_post.get("status") or "UNKNOWN"
     published_url = blogger_post.get("published_url") or blogger_post.get("publishedURL")
@@ -124,8 +132,14 @@ def main() -> int:
     parser.add_argument("--module", help="Exécuter un module seul (numéro 1-7 ou nom).")
     parser.add_argument("--mock", action="store_true", help="Utiliser des données simulées sans appels réseau.")
     parser.add_argument("--json", action="store_true", help="Afficher le résultat final en JSON.")
+    parser.add_argument(
+        "--profile",
+        help="Charger la configuration du profil depuis .env.<profil>.",
+    )
     # Les options sont extraites de la ligne de commande.
     args = parser.parse_args()
+    if args.profile:
+        os.environ["BLOG_PROFILE"] = args.profile
     try:
         # Un module individuel s'exécute sans lancer les autres étapes du pipeline.
         if args.module:

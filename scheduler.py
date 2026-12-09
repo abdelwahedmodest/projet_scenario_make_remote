@@ -3,6 +3,7 @@ import argparse
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -14,12 +15,26 @@ from datetime import datetime
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_INTERVAL_MINUTES = 60
 LOGGER = logging.getLogger("travel_blogger.scheduler")
+PROFILE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 
-def load_environment():
-    """Charge .env sans remplacer les variables déjà fournies par le système."""
+def load_environment(profile=None):
+    """Charge le profil sélectionné, ou .env, sans écraser l'environnement."""
+    selected_profile = profile if profile is not None else os.getenv("BLOG_PROFILE")
+    if selected_profile:
+        if not PROFILE_NAME_PATTERN.fullmatch(selected_profile):
+            raise ValueError("Nom de profil BLOG_PROFILE invalide.")
+        env_file = PROJECT_DIR / f".env.{selected_profile}"
+        if not env_file.is_file():
+            raise FileNotFoundError(
+                f"Profil Blogger « {selected_profile} » introuvable : "
+                f"le fichier {env_file.name} n'existe pas."
+            )
+    else:
+        env_file = PROJECT_DIR / ".env"
+
     try:
         from dotenv import load_dotenv
     except ImportError:
@@ -29,7 +44,7 @@ def load_environment():
         )
         return
 
-    load_dotenv(PROJECT_DIR / ".env", override=False)
+    load_dotenv(env_file, override=False)
 
 
 def get_publish_interval(environ=None):
@@ -59,14 +74,17 @@ def _log_process_output(stream, stream_name):
         stream.close()
 
 
-def run_main(stop_event):
+def run_main(stop_event, profile=None):
     """Exécute le pipeline une fois et journalise son résultat."""
     started_at = datetime.now().astimezone().isoformat(timespec="seconds")
     LOGGER.info("Démarrage de main.py --json à %s.", started_at)
     process = None
     try:
+        command = [sys.executable, "main.py", "--json"]
+        if profile:
+            command.extend(["--profile", profile])
         process = subprocess.Popen(
-            [sys.executable, "main.py", "--json"],
+            command,
             cwd=str(PROJECT_DIR),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -130,9 +148,12 @@ def _watch_stdin_for_shutdown(stop_event):
         LOGGER.exception("Erreur lors de la lecture de la commande d'arrêt stdin.")
 
 
-def main(control_stdin=False):
+def main(control_stdin=False, profile=None):
     """Lance le pipeline immédiatement, puis selon l'intervalle configuré."""
-    load_environment()
+    profile = profile or os.getenv("BLOG_PROFILE")
+    if profile:
+        os.environ["BLOG_PROFILE"] = profile
+    load_environment(profile)
     interval_seconds = get_publish_interval() * 60
     stop_event = threading.Event()
 
@@ -159,7 +180,7 @@ def main(control_stdin=False):
     try:
         while not stop_event.is_set():
             next_run = time.monotonic() + interval_seconds
-            run_main(stop_event)
+            run_main(stop_event, profile=profile)
             if stop_event.is_set():
                 break
 
@@ -190,5 +211,6 @@ if __name__ == "__main__":
         action="store_true",
         help="Accepter la ligne STOP sur stdin pour arrêter proprement le planificateur.",
     )
+    parser.add_argument("--profile", help="Charger la configuration depuis .env.<profil>.")
     arguments = parser.parse_args()
-    sys.exit(main(control_stdin=arguments.control_stdin))
+    sys.exit(main(control_stdin=arguments.control_stdin, profile=arguments.profile))

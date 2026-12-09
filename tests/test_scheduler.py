@@ -1,14 +1,34 @@
 import io
 import logging
+import os
 import subprocess
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import scheduler
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_load_environment_selects_profile_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env.automaintenance").write_text(
+                "SCHEDULER_PROFILE_TEST=automaintenance\n",
+                encoding="utf-8",
+            )
+            with patch.object(scheduler, "PROJECT_DIR", root), patch.dict(
+                os.environ, {}, clear=True
+            ):
+                scheduler.load_environment("automaintenance")
+
+                self.assertEqual(
+                    os.environ["SCHEDULER_PROFILE_TEST"],
+                    "automaintenance",
+                )
+
     def test_interval_defaults_and_rejects_non_positive_values(self):
         self.assertEqual(scheduler.get_publish_interval({}), 60)
         self.assertEqual(scheduler.get_publish_interval({"PUBLISH_INTERVAL_MINUTES": "15"}), 15)
@@ -37,6 +57,28 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(any("Code de retour de main.py : 2" in line for line in captured.output))
         self.assertTrue(any("article créé" in line for line in captured.output))
         self.assertTrue(any("avertissement" in line for line in captured.output))
+
+    @patch("scheduler.subprocess.Popen")
+    def test_run_main_passes_selected_profile_to_child(self, popen):
+        process = Mock()
+        process.stdout = io.StringIO("")
+        process.stderr = io.StringIO("")
+        process.wait.return_value = None
+        process.returncode = 0
+        popen.return_value = process
+
+        scheduler.run_main(threading.Event(), profile="automaintenance")
+
+        self.assertEqual(
+            popen.call_args.args[0],
+            [
+                scheduler.sys.executable,
+                "main.py",
+                "--json",
+                "--profile",
+                "automaintenance",
+            ],
+        )
 
     @patch("scheduler.subprocess.Popen")
     def test_run_main_terminates_child_when_shutdown_is_requested(self, popen):

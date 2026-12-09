@@ -31,7 +31,8 @@ instructions. Les tests simulés ne créent aucune ressource distante.
 - Une clé Gemini et une clé Unsplash.
 - Un compte Google autorisé à accéder au tableur, au dossier Drive et au blog Traveling.
 
-Copiez `.env.example` vers `.env` (un `.env` à placeholders est fourni) et complétez :
+Copiez `.env.example` vers `.env` ou vers un fichier `.env.<profil>`, puis
+complétez les valeurs nécessaires :
 
 | Variable | Où l'obtenir / usage |
 |---|---|
@@ -39,13 +40,36 @@ Copiez `.env.example` vers `.env` (un `.env` à placeholders est fourni) et comp
 | `UNSPLASH_ACCESS_KEY` | Unsplash Developers, application enregistrée; recherche photo. |
 | `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` | Google Cloud Console → Identifiants → ID client OAuth de type application de bureau, destiné au script Python. |
 | `GOOGLE_SERVICE_ACCOUNT_FILE` | Facultatif : chemin local du JSON du compte de service, utile pour Sheets/Drive. Partagez le tableur et le dossier avec l'adresse e-mail de ce compte. Blogger nécessite un OAuth utilisateur ayant accès au blog. |
-| `GOOGLE_SHEETS_ID` / `GOOGLE_SHEET_NAME` | Identifiant du tableur et nom de l'onglet; valeurs du scénario déjà préremplies. |
-| `GOOGLE_DRIVE_FOLDER_ID` | ID du dossier Drive; valeur du scénario déjà préremplie. |
-| `BLOGGER_BLOG_ID` | Identifiant du blog Traveling; valeur du scénario déjà préremplie. |
+| `GOOGLE_SHEETS_ID` / `GOOGLE_SHEET_NAME` | ID du tableur et nom de l'onglet source du profil. |
+| `GOOGLE_DRIVE_FOLDER_ID` | ID du dossier Drive cible. |
+| `BLOGGER_BLOG_ID` | Identifiant du blog ciblé par le profil. |
 | `BLOGGER_POST_STATUS` | `LIVE` (par défaut) publie l'article immédiatement; utiliser `DRAFT` pour le garder privé. |
 | `BLOGGER_HTTP_TIMEOUT` / `BLOGGER_HTTP_RETRIES` | Délai maximal en secondes (40 par défaut) et nombre de reprises (2 par défaut) pour le GET Blogger. |
 | `PUBLISH_INTERVAL_MINUTES` | Intervalle entre les lancements de l'automatisation par `scheduler.py` (60 minutes par défaut; valeur minimale : 1). |
 | `GOOGLE_TOKEN_FILE` | Chemin du jeton OAuth utilisateur sauvegardé après le premier consentement. |
+
+### Ajouter un profil de blog
+
+Pour ajouter un blog sans modifier le dépôt, copiez `.env.example` vers
+`.env.<nom_blog>` (par exemple `.env.automaintenance`) et renseignez au minimum
+`GOOGLE_SHEETS_ID`, `GOOGLE_SHEET_NAME` et `BLOGGER_BLOG_ID`, ainsi que les
+clés API et identifiants requis. Le profil HTTP Blogger peut réutiliser les
+valeurs de `modules/.env.http_blogger` lorsque ses paramètres ne sont pas
+présents dans le fichier de profil. Les fichiers `.env` et `.env.*` sont ignorés
+par Git.
+
+Lancez le pipeline avec le profil choisi :
+
+```bash
+./setup.sh run <nom_blog>
+# Exemple
+./setup.sh run automaintenance
+```
+
+Le profil doit correspondre à un fichier `.env.<profil>` existant; sinon le
+script s'arrête avec un message explicite. Sans profil, `.env` est chargé.
+L'exécution directe accepte également `python main.py --profile <nom_blog>`;
+la variable `BLOG_PROFILE=<nom_blog>` est aussi prise en charge.
 
 La génération d'article utilise `gemini-3.5-flash-lite` en premier. En cas de
 HTTP 429/503 ou d'un quota signalé en HTTP 403, elle essaie dans l'ordre
@@ -118,6 +142,8 @@ Pour afficher le résultat structuré :
 
 ```bash
 python main.py --json
+# ou pour un profil précis
+python main.py --profile automaintenance --json
 ```
 
 Le scénario s'arrête explicitement à la première erreur API. Si aucune ligne ne
@@ -128,17 +154,19 @@ public immédiatement. Pour tester sans publier, utilisez `--mock` ou définisse
 
 ## Planification automatique
 
-Le planificateur charge `.env` sans écraser les variables déjà présentes dans
-l'environnement et lance le pipeline tout de suite, puis à l'intervalle défini
-par `PUBLISH_INTERVAL_MINUTES` (60 minutes par défaut). Si une exécution dépasse
-un intervalle, les occurrences manquées sont ignorées; aucun second processus
-n'est lancé en parallèle. `SIGINT`, `SIGTERM` et `Ctrl+C` arrêtent proprement le
-planificateur et son processus enfant.
+Le planificateur charge `.env` (ou `.env.<profil>` avec `--profile`) sans
+écraser les variables déjà présentes dans l'environnement et lance le pipeline
+tout de suite, puis à l'intervalle défini par `PUBLISH_INTERVAL_MINUTES`
+(60 minutes par défaut). Si une exécution dépasse un intervalle, les occurrences
+manquées sont ignorées; aucun second processus n'est lancé en parallèle.
+`SIGINT`, `SIGTERM` et `Ctrl+C` arrêtent proprement le planificateur et son
+processus enfant.
 
 En développement :
 
 ```bash
 python scheduler.py
+python scheduler.py --profile automaintenance
 ```
 
 En production avec `nohup` :
@@ -154,14 +182,13 @@ un fichier protégé ou l'environnement du service.
 
 ## Publication périodique avec GitHub Actions
 
-Le workflow `.github/workflows/travel-publisher.yml` exécute `python main.py`
-sur un runner Linux toutes les 15 minutes (cron UTC). Il est placé sur la
-branche par défaut `master`; les exécutions planifiées ne démarrent que depuis
-la branche par défaut. `workflow_dispatch` permet aussi de lancer le workflow
-manuellement depuis l’onglet Actions, en choisissant une branche comme
-`thirdversion`.
+Le workflow `.github/workflows/travel-publisher.yml` publie `travel` et
+`automaintenance` toutes les 15 minutes sur un runner Linux. Il crée le fichier
+`.env.<profil>` à partir des secrets, puis lance `./setup.sh run <profil>`.
+Dans l’onglet Actions, `workflow_dispatch` permet de choisir `all`, `travel` ou
+`automaintenance`.
 
-Ajoutez ces **Actions repository secrets** dans les paramètres GitHub :
+Ajoutez ces **Actions repository secrets** communs dans les paramètres GitHub :
 
 | Secret | Contenu |
 |---|---|
@@ -172,19 +199,32 @@ Ajoutez ces **Actions repository secrets** dans les paramètres GitHub :
 | `GOOGLE_SERVICE_ACCOUNT_JSON_BASE64` | Facultatif : fichier JSON du compte de service encodé en base64 pour Sheets/Drive. Blogger utilise toujours le jeton OAuth utilisateur. |
 | `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` | Facultatifs si les identifiants OAuth sont déjà inclus dans `token.json`; utiles pour renouveler ou réautoriser le jeton. |
 
-Sous Linux, encodez les deux fichiers sensibles sans les ajouter au dépôt :
+Ajoutez également les secrets propres à chaque blog. Les variables de dépôt
+utilisées auparavant pour `travel` doivent être migrées vers les secrets
+préfixés `TRAVEL_` :
+
+| Secrets `travel` | Secrets `automaintenance` |
+|---|---|
+| `TRAVEL_SHEET_ID` | `AUTOMAINTENANCE_SHEET_ID` |
+| `TRAVEL_SHEET_NAME` | `AUTOMAINTENANCE_SHEET_NAME` |
+| `TRAVEL_DRIVE_FOLDER_ID` | `AUTOMAINTENANCE_DRIVE_FOLDER_ID` |
+| `TRAVEL_BLOG_ID` | `AUTOMAINTENANCE_BLOG_ID` |
+
+`TRAVEL_BLOGGER_POST_STATUS` et `AUTOMAINTENANCE_BLOGGER_POST_STATUS` sont
+facultatifs; leur valeur par défaut est `LIVE`. Utilisez `DRAFT` pour éviter
+une publication publique immédiate.
+
+Sous Linux, encodez les fichiers sensibles sans les ajouter au dépôt :
 
 ```bash
 base64 -w 0 token.json
 base64 -w 0 modules/.env.http_blogger
 ```
 
-Le workflow reconstruit ces fichiers sur le runner à partir des secrets et ne
-les journalise pas. Les ID non secrets peuvent être surchargés avec les Actions
-repository variables `GOOGLE_SHEETS_ID`, `GOOGLE_SHEET_NAME`,
-`GOOGLE_DRIVE_FOLDER_ID` et `BLOGGER_BLOG_ID`. La variable
-`BLOGGER_POST_STATUS` vaut `LIVE` par défaut; choisissez `DRAFT` pour éviter
-une publication publique immédiate.
+Le workflow reconstruit `token.json`, `modules/.env.http_blogger` et le fichier
+de profil sur le runner à partir des secrets; il ne journalise pas leur
+contenu. `GOOGLE_SERVICE_ACCOUNT_JSON_BASE64` reste facultatif et, s'il est
+fourni, recrée `service-account.json`.
 
 ## Tester les modules séparément
 

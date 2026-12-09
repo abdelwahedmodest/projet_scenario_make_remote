@@ -111,6 +111,29 @@ class HttpBloggerPublishedUrlTests(unittest.TestCase):
         self.assertEqual(mock_result["lookup_status"], "MOCK")
         self.assertEqual(mock_result["status"], "LIVE")
 
+    def test_profile_overrides_shared_http_blog_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile_path = root / ".env.automaintenance"
+            profile_path.write_text(
+                "HTTP_BLOGGER_BLOG_ID=maintenance-blog\n"
+                "HTTP_BLOGGER_CLIENT_ID=VOTRE_CLIENT_ID_OAUTH\n",
+                encoding="utf-8",
+            )
+            shared_path = root / "modules" / ".env.http_blogger"
+            shared_path.parent.mkdir()
+            shared_path.write_text(
+                "HTTP_BLOGGER_CLIENT_ID=shared-client\n",
+                encoding="utf-8",
+            )
+            with patch.object(blogger, "PROJECT_ROOT", root), patch.object(
+                blogger, "DEFAULT_ENV_PATH", shared_path
+            ), patch.dict("os.environ", {"BLOG_PROFILE": "automaintenance"}):
+                config = blogger._read_config(None)
+
+        self.assertEqual(config["HTTP_BLOGGER_BLOG_ID"], "maintenance-blog")
+        self.assertEqual(config["HTTP_BLOGGER_CLIENT_ID"], "shared-client")
+
 
 if __name__ == "__main__":
     unittest.main()

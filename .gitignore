@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 modules/.env.http_blogger
 token.json
 service-account.json

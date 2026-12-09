@@ -4,6 +4,7 @@ import getpass
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -15,19 +16,47 @@ from dotenv import dotenv_values
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_ENV_PATH = Path(__file__).with_name(".env.http_blogger")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROFILE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 RETRYABLE_STATUS_CODES = {404, 503}
 MAX_GET_ATTEMPTS = 3
 
 
+def _resolve_env_path(env_path: str | Path | None) -> Path:
+    if env_path:
+        return Path(env_path).expanduser()
+
+    profile = os.getenv("BLOG_PROFILE", "").strip()
+    if profile:
+        if not PROFILE_NAME_PATTERN.fullmatch(profile):
+            raise ValueError("Nom de profil BLOG_PROFILE invalide.")
+        path = PROJECT_ROOT / f".env.{profile}"
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Profil Blogger « {profile} » introuvable : "
+                f"le fichier {path.name} n'existe pas."
+            )
+        return path
+    return DEFAULT_ENV_PATH
+
+
 def _read_config(env_path: str | Path | None) -> dict[str, Any]:
-    """Load only this module's dotenv file without changing process environment."""
-    path = Path(env_path).expanduser() if env_path else DEFAULT_ENV_PATH
+    """Load the selected profile, with the legacy HTTP file as shared fallback."""
+    path = _resolve_env_path(env_path)
     if not path.is_file():
         raise FileNotFoundError(
             f"Fichier de configuration HTTP Blogger introuvable : {path}. "
             "Copiez modules/.env.http_blogger.example vers modules/.env.http_blogger."
         )
-    return dotenv_values(path, interpolate=False)
+    config = {}
+    if env_path is None and os.getenv("BLOG_PROFILE", "").strip() and DEFAULT_ENV_PATH.is_file():
+        config.update(dotenv_values(DEFAULT_ENV_PATH, interpolate=False))
+    for key, value in dotenv_values(path, interpolate=False).items():
+        if value is not None and not str(value).strip().startswith("VOTRE_"):
+            config[key] = value
+        else:
+            config.setdefault(key, value)
+    return config
 
 
 def _required(config: dict[str, Any], key: str) -> str:
@@ -50,7 +79,7 @@ def _write_env_values(
     updates: dict[str, str],
 ) -> None:
     """Update token variables while preserving the dedicated dotenv file."""
-    path = Path(env_path).expanduser() if env_path else DEFAULT_ENV_PATH
+    path = _resolve_env_path(env_path)
     content = path.read_text(encoding="utf-8")
     updated_lines = []
     written = set()
@@ -434,6 +463,7 @@ def main() -> int:
     parser.add_argument("post_id", nargs="?", help="Identifiant du post Blogger.")
     parser.add_argument("--blog-id", help="ID de blog; sinon HTTP_BLOGGER_BLOG_ID du fichier dédié.")
     parser.add_argument("--env-path", help="Chemin du fichier .env propre à ce module.")
+    parser.add_argument("--profile", help="Charger la configuration depuis .env.<profil>.")
     parser.add_argument("--mock", action="store_true", help="Tester sans fichier .env ni appel réseau.")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument(
@@ -447,6 +477,8 @@ def main() -> int:
         help="Échanger un code OAuth et enregistrer les tokens dans le .env dédié.",
     )
     args = parser.parse_args()
+    if args.profile:
+        os.environ["BLOG_PROFILE"] = args.profile
     if args.auth_url:
         print(build_authorization_url(args.env_path))
         return 0
