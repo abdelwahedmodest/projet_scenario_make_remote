@@ -38,8 +38,7 @@ def create_post(
     # Le mode test représente la réponse Blogger sans créer de ressource distante.
     if mock:
         return {"id": "mock-blogger-post-id", "title": title, "status": status, "content": content}
-    # L'ID est configurable, avec le blog Traveling du blueprint comme défaut.
-    blog_id = setting("BLOGGER_BLOG_ID", "7160275187958094436")
+    blog_id = setting("BLOGGER_BLOG_ID")
     # Le client Blogger utilise l'API v3 et nécessite un compte OAuth Google autorisé.
     blogger = google_api("blogger", "v3")
     # L'option isDraft et le statut du post sont gardés cohérents.

@@ -36,19 +36,6 @@ jobs:
             secret_prefix: AUTOMAINTENANCE
     env:
       BLOG_PROFILE: ${{ matrix.profile }}
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
-      GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
-      GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
-      GOOGLE_TOKEN_FILE: token.json
-      GOOGLE_SHEETS_ID: ${{ secrets[format('{0}_SHEET_ID', matrix.secret_prefix)] }}
-      GOOGLE_SHEET_NAME: ${{ secrets[format('{0}_SHEET_NAME', matrix.secret_prefix)] }}
-      GOOGLE_DRIVE_FOLDER_ID: ${{ secrets[format('{0}_DRIVE_FOLDER_ID', matrix.secret_prefix)] }}
-      BLOGGER_BLOG_ID: ${{ secrets[format('{0}_BLOG_ID', matrix.secret_prefix)] }}
-      BLOGGER_POST_STATUS: ${{ secrets[format('{0}_BLOGGER_POST_STATUS', matrix.secret_prefix)] || 'LIVE' }}
-      BLOGGER_HTTP_TIMEOUT: "40"
-      BLOGGER_HTTP_RETRIES: "2"
-      PUBLISH_INTERVAL_MINUTES: "60"
       PYTHONUNBUFFERED: "1"
       PYTHONIOENCODING: utf-8
 
@@ -75,24 +62,19 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Restore Google and Blogger credentials
+      - name: Restore Google credentials
         if: steps.selection.outputs.run == 'true'
         env:
           GOOGLE_TOKEN_JSON_BASE64: ${{ secrets.GOOGLE_TOKEN_JSON_BASE64 }}
           GOOGLE_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON_BASE64 }}
-          HTTP_BLOGGER_ENV_BASE64: ${{ secrets.HTTP_BLOGGER_ENV_BASE64 }}
         run: |
           set -euo pipefail
 
           : "${GOOGLE_TOKEN_JSON_BASE64:?Add GOOGLE_TOKEN_JSON_BASE64 to repository secrets}"
-          : "${HTTP_BLOGGER_ENV_BASE64:?Add HTTP_BLOGGER_ENV_BASE64 to repository secrets}"
-
           printf '%s' "$GOOGLE_TOKEN_JSON_BASE64" | base64 --decode > token.json
           python -m json.tool token.json > /dev/null
+          python -c "import json; d=json.load(open('token.json', encoding='utf-8')); fields=('refresh_token','client_id','client_secret'); missing=[k for k in fields if not d.get(k)]; assert not missing, 'token.json missing required OAuth fields: ' + ', '.join(missing); required={'https://www.googleapis.com/auth/spreadsheets','https://www.googleapis.com/auth/drive','https://www.googleapis.com/auth/documents','https://www.googleapis.com/auth/blogger'}; missing=required-set(d.get('scopes', [])); assert not missing, 'token.json missing OAuth scopes: ' + ', '.join(sorted(missing))"
           chmod 600 token.json
-
-          printf '%s' "$HTTP_BLOGGER_ENV_BASE64" | base64 --decode > modules/.env.http_blogger
-          chmod 600 modules/.env.http_blogger
 
           if [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON_BASE64" ]; then
             printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON_BASE64" | base64 --decode > service-account.json
@@ -103,7 +85,14 @@ jobs:
       - name: Create profile environment file
         if: steps.selection.outputs.run == 'true'
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
           GOOGLE_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON_BASE64 }}
+          GOOGLE_SHEETS_ID: ${{ secrets[format('{0}_SHEET_ID', matrix.secret_prefix)] }}
+          GOOGLE_SHEET_NAME: ${{ secrets[format('{0}_SHEET_NAME', matrix.secret_prefix)] }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets[format('{0}_DRIVE_FOLDER_ID', matrix.secret_prefix)] }}
+          BLOGGER_BLOG_ID: ${{ secrets[format('{0}_BLOG_ID', matrix.secret_prefix)] }}
+          BLOGGER_POST_STATUS: ${{ secrets[format('{0}_BLOGGER_POST_STATUS', matrix.secret_prefix)] || 'LIVE' }}
         run: |
           set -euo pipefail
 
@@ -118,17 +107,16 @@ jobs:
           {
             printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY"
             printf 'UNSPLASH_ACCESS_KEY=%s\n' "$UNSPLASH_ACCESS_KEY"
-            printf 'GOOGLE_OAUTH_CLIENT_ID=%s\n' "$GOOGLE_OAUTH_CLIENT_ID"
-            printf 'GOOGLE_OAUTH_CLIENT_SECRET=%s\n' "$GOOGLE_OAUTH_CLIENT_SECRET"
-            printf 'GOOGLE_TOKEN_FILE=%s\n' "$GOOGLE_TOKEN_FILE"
+            printf 'GOOGLE_TOKEN_FILE=%s\n' "token.json"
+            printf 'GOOGLE_OAUTH_ALLOW_INTERACTIVE=%s\n' "false"
             printf 'GOOGLE_SHEETS_ID=%s\n' "$GOOGLE_SHEETS_ID"
             printf 'GOOGLE_SHEET_NAME=%s\n' "$GOOGLE_SHEET_NAME"
             printf 'GOOGLE_DRIVE_FOLDER_ID=%s\n' "$GOOGLE_DRIVE_FOLDER_ID"
             printf 'BLOGGER_BLOG_ID=%s\n' "$BLOGGER_BLOG_ID"
             printf 'BLOGGER_POST_STATUS=%s\n' "$BLOGGER_POST_STATUS"
-            printf 'BLOGGER_HTTP_TIMEOUT=%s\n' "$BLOGGER_HTTP_TIMEOUT"
-            printf 'BLOGGER_HTTP_RETRIES=%s\n' "$BLOGGER_HTTP_RETRIES"
-            printf 'PUBLISH_INTERVAL_MINUTES=%s\n' "$PUBLISH_INTERVAL_MINUTES"
+            printf 'BLOGGER_HTTP_TIMEOUT=%s\n' "40"
+            printf 'BLOGGER_HTTP_RETRIES=%s\n' "2"
+            printf 'PUBLISH_INTERVAL_MINUTES=%s\n' "60"
             if [ -n "$GOOGLE_SERVICE_ACCOUNT_JSON_BASE64" ]; then
               printf 'GOOGLE_SERVICE_ACCOUNT_FILE=%s\n' "service-account.json"
             fi

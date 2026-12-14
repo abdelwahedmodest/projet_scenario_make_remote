@@ -2,12 +2,14 @@
 # Les imports ci-dessous fournissent l'accès aux variables d'environnement et aux fichiers.
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
 # dotenv charge les paramètres du fichier .env sans remplacer les variables déjà définies.
 from dotenv import load_dotenv
 # Google Auth gère les jetons OAuth et les comptes de service.
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google.oauth2 import service_account
@@ -52,7 +54,7 @@ ENV_FILE = load_profile_environment()
 
 def setting(name: str, default: str = "") -> str:
     """Renvoie une variable d'environnement et signale les valeurs encore fictives."""
-    # La valeur explicite prévaut; le défaut permet les identifiants publics prédéfinis.
+    # La valeur explicite prévaut; les défauts sont réservés aux options documentées.
     value = os.getenv(name, default).strip()
     # Une valeur de type VOTRE_... est un rappel de configuration, pas un secret utilisable.
     if not value or value.startswith("VOTRE_") or value.startswith("A_REMPLIR"):
@@ -63,7 +65,33 @@ def setting(name: str, default: str = "") -> str:
     return value
 
 
-def google_credentials(scopes: list[str] | None = None, allow_service_account: bool = True) -> Any:
+def _save_credentials(token_file: Path, credentials: Credentials) -> None:
+    """Enregistre le jeton OAuth atomiquement avec des droits restrictifs."""
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=token_file.parent,
+            prefix=f".{token_file.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_file.write(credentials.to_json())
+            temporary_path = Path(temporary_file.name)
+        os.replace(temporary_path, token_file)
+        if os.name != "nt":
+            token_file.chmod(0o600)
+    finally:
+        if temporary_path and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def google_credentials(
+    scopes: list[str] | None = None,
+    allow_service_account: bool = True,
+    force_refresh: bool = False,
+) -> Any:
     """Construit les identifiants Google par compte de service ou OAuth utilisateur."""
     # Les scopes fournis sont copiés pour ne pas modifier la configuration globale.
     requested_scopes = scopes or GOOGLE_SCOPES
@@ -84,12 +112,42 @@ def google_credentials(scopes: list[str] | None = None, allow_service_account: b
     # Le mode OAuth utilisateur est nécessaire notamment pour publier sur Blogger.
     token_file = PROJECT_ROOT / os.getenv("GOOGLE_TOKEN_FILE", "token.json")
     # Les identifiants déjà autorisés sont chargés s'ils sont disponibles.
-    credentials = Credentials.from_authorized_user_file(str(token_file), requested_scopes) if token_file.is_file() else None
-    # Un jeton expiré est rafraîchi si son jeton de renouvellement est disponible.
-    if credentials and credentials.expired and credentials.refresh_token:
-        credentials.refresh(Request())
+    try:
+        credentials = (
+            Credentials.from_authorized_user_file(str(token_file), requested_scopes)
+            if token_file.is_file()
+            else None
+        )
+    except (ValueError, KeyError) as error:
+        raise RuntimeError(f"Le fichier OAuth {token_file.name} est invalide : {error}") from error
+
+    if force_refresh and (not credentials or not credentials.refresh_token):
+        raise RuntimeError(
+            "Impossible de renouveler le jeton OAuth Google : token.json ne contient "
+            "pas de refresh_token. Réautorisez le compte avec le client OAuth Desktop."
+        )
+    if credentials and (force_refresh or not credentials.valid) and credentials.refresh_token:
+        try:
+            credentials.refresh(Request())
+        except RefreshError as error:
+            raise RuntimeError(
+                f"Échec du renouvellement OAuth Google via oauth2.googleapis.com/token : "
+                f"{error}"
+            ) from error
+        if not credentials.valid:
+            raise RuntimeError("Google n'a pas fourni de jeton OAuth valide après renouvellement.")
+        _save_credentials(token_file, credentials)
     # L'absence de jeton valide lance le flux OAuth local à partir des identifiants client.
     if not credentials or not credentials.valid:
+        interactive_setting = os.getenv("GOOGLE_OAUTH_ALLOW_INTERACTIVE", "true").strip().lower()
+        if interactive_setting not in {"true", "false"}:
+            raise ValueError("GOOGLE_OAUTH_ALLOW_INTERACTIVE doit valoir 'true' ou 'false'.")
+        if interactive_setting == "false":
+            raise RuntimeError(
+                "Identifiants Google absents ou invalides; le flux OAuth interactif est "
+                "désactivé. Fournissez un token.json valide ou activez explicitement "
+                "GOOGLE_OAUTH_ALLOW_INTERACTIVE=true hors CI."
+            )
         client_id = setting("GOOGLE_OAUTH_CLIENT_ID")
         client_secret = setting("GOOGLE_OAUTH_CLIENT_SECRET")
         # La configuration OAuth temporaire est fournie en mémoire au flux d'installation.
@@ -106,9 +164,9 @@ def google_credentials(scopes: list[str] | None = None, allow_service_account: b
             requested_scopes,
         )
         # Le client Desktop utilise une redirection loopback IPv4 sur un port local libre.
-        credentials = flow.run_local_server(host="127.0.0.1", port=0)
+        credentials = flow.run_local_server(host="127.0.0.1", port=0, prompt="consent")
         # Le jeton est conservé localement pour les exécutions ultérieures.
-        token_file.write_text(credentials.to_json(), encoding="utf-8")
+        _save_credentials(token_file, credentials)
     # Les identifiants valides sont retournés au client Google demandeur.
     return credentials
 

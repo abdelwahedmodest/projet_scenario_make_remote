@@ -13,8 +13,8 @@ def filter_rows(mock: bool = False) -> dict:
             "__ROW_NUMBER__": 2,
         }
     # Les valeurs par défaut reprennent le tableur et l'onglet du scénario.
-    spreadsheet_id = setting("GOOGLE_SHEETS_ID", "1b6nBNpwBkSod-cgCm4ibDtKx6n33V80oqw9xP5DJsNM")
-    sheet_name = setting("GOOGLE_SHEET_NAME", "Articles")
+    spreadsheet_id = setting("GOOGLE_SHEETS_ID")
+    sheet_name = setting("GOOGLE_SHEET_NAME")
     # Le client utilise l'API Google Sheets v4.
     sheets = google_api("sheets", "v4")
     # La lecture couvre exactement les colonnes A à H, avec en-têtes en ligne 1.

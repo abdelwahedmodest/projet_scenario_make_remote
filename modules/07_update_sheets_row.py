@@ -29,8 +29,8 @@ def update_row(
             "mock": True,
         }
     # Les paramètres utilisent les identifiants du scénario comme valeurs par défaut.
-    spreadsheet_id = setting("GOOGLE_SHEETS_ID", "1b6nBNpwBkSod-cgCm4ibDtKx6n33V80oqw9xP5DJsNM")
-    sheet_name = setting("GOOGLE_SHEET_NAME", "Articles")
+    spreadsheet_id = setting("GOOGLE_SHEETS_ID")
+    sheet_name = setting("GOOGLE_SHEET_NAME")
     # Un brouillon sans URL publique ne modifie que F et préserve toute valeur existante en G.
     sheets = google_api("sheets", "v4")
     update_range = f"'{sheet_name}'!F{int(row_number)}"

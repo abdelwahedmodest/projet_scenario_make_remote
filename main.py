@@ -36,7 +36,7 @@ def run_pipeline(mock: bool = False) -> dict:
         return {"status": "no_rows"}
     from modules.common import setting
 
-    blog_id = setting("BLOGGER_BLOG_ID", "7160275187958094436")
+    blog_id = setting("BLOGGER_BLOG_ID")
     # La progression indique le titre ciblé sans afficher les credentials.
     LOGGER.info("Traitement de l'article : %s", row.get("D", ""))
     # Gemini rédige l'article anglais à partir des champs source.

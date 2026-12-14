@@ -51,9 +51,8 @@ else
   # Linux, macOS et WSL placent l'interpréteur sous bin.
   VENV_PYTHON="$VENV_DIR/bin/python"
 fi
-# Met pip à jour puis installe les bibliothèques nécessaires au scénario.
-"$VENV_PYTHON" -m pip install --upgrade pip
-"$VENV_PYTHON" -m pip install -r requirements.txt
+# Installe les bibliothèques nécessaires sans mise à niveau réseau de pip.
+"$VENV_PYTHON" -m pip install --disable-pip-version-check -r requirements.txt
 # Exécute la sous-commande demandée.
 case "$COMMAND" in
   install)

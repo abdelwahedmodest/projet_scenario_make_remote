@@ -3,6 +3,9 @@
 !.env.example
 modules/.env.http_blogger
 token.json
+token.json*
 service-account.json
+# Fichier client OAuth Web téléchargé, non consommé par l'application.
+abc.json
 __pycache__/
 *.py[cod]

@@ -43,7 +43,6 @@ FORM_PAGES = (
                 "GOOGLE_SHEETS_ID",
                 "ID du tableur Google",
                 "Identifiant du tableur dans son URL.",
-                "1b6nBNpwBkSod-cgCm4ibDtKx6n33V80oqw9xP5DJsNM",
             ),
             FieldSpec(
                 "GOOGLE_SHEET_NAME",
@@ -95,25 +94,24 @@ FORM_PAGES = (
     {
         "title": "4. Archive — Google Drive",
         "description": (
-            "Un document Google Docs est créé dans le dossier choisi. Ces identifiants OAuth "
-            "sont partagés par les services Google du scénario."
+            "Un document Google Docs est créé dans le dossier choisi. Le même jeton OAuth "
+            "utilisateur est partagé par les services Google du scénario."
         ),
         "fields": (
             FieldSpec(
                 "GOOGLE_DRIVE_FOLDER_ID",
                 "ID du dossier Drive",
                 "Les identifiants utilisés par le scénario doivent avoir accès à ce dossier.",
-                "10h6wxp52QjoMFJe0tGfc1h5l9G_R2iOz",
             ),
             FieldSpec(
                 "GOOGLE_OAUTH_CLIENT_ID",
                 "ID client OAuth Google",
-                "Identifiant OAuth de type « Application de bureau ».",
+                "Client Desktop, requis seulement si le jeton OAuth doit être créé.",
             ),
             FieldSpec(
                 "GOOGLE_OAUTH_CLIENT_SECRET",
                 "Secret client OAuth Google",
-                "Secret associé à l’identifiant OAuth ci-dessus.",
+                "Secret associé au client Desktop; jamais celui d’un client Web Make.",
                 secret=True,
             ),
             FieldSpec(
@@ -126,22 +124,25 @@ FORM_PAGES = (
         ),
         "required": (
             "GOOGLE_DRIVE_FOLDER_ID",
-            "GOOGLE_OAUTH_CLIENT_ID",
-            "GOOGLE_OAUTH_CLIENT_SECRET",
         ),
     },
     {
         "title": "5. Publication — Blogger",
         "description": (
-            "Le billet est créé en brouillon sur le blog sélectionné. La ligne Sheets reçoit "
-            "le statut « Brouillon »; aucune URL publique n’est écrite."
+            "Le statut LIVE publie immédiatement; choisissez DRAFT pour éviter une publication "
+            "publique. Le blog est lu dans la configuration du profil."
         ),
         "fields": (
             FieldSpec(
                 "BLOGGER_BLOG_ID",
                 "ID du blog Blogger",
                 "ID du blog cible dans Blogger.",
-                "7160275187958094436",
+            ),
+            FieldSpec(
+                "BLOGGER_POST_STATUS",
+                "Statut de publication",
+                "LIVE publie immédiatement; DRAFT crée un brouillon.",
+                "LIVE",
             ),
         ),
         "required": ("BLOGGER_BLOG_ID",),
@@ -623,11 +624,19 @@ class ScenarioApp:
             "GEMINI_API_KEY",
             "UNSPLASH_ACCESS_KEY",
             "GOOGLE_DRIVE_FOLDER_ID",
-            "GOOGLE_OAUTH_CLIENT_ID",
-            "GOOGLE_OAUTH_CLIENT_SECRET",
             "BLOGGER_BLOG_ID",
         )
         missing = self._missing_keys(keys)
+        token_value = self.field_vars["GOOGLE_TOKEN_FILE"].get().strip()
+        token_path = Path(token_value)
+        if not token_path.is_absolute():
+            token_path = PROJECT_ROOT / token_path
+        if not token_path.is_file():
+            missing.extend(
+                self._missing_keys(
+                    ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET")
+                )
+            )
         service_account = self.field_vars["GOOGLE_SERVICE_ACCOUNT_FILE"].get().strip()
         if _usable(service_account):
             credentials_path = Path(service_account)
@@ -708,9 +717,12 @@ class ScenarioApp:
 
     def _launch_process(self, kind: str, command: list[str]) -> None:
         try:
+            process_environment = os.environ.copy()
+            process_environment.pop("BLOG_PROFILE", None)
             self.process = subprocess.Popen(
                 command,
                 cwd=str(PROJECT_ROOT),
+                env=process_environment,
                 stdin=subprocess.PIPE if kind == "automation" else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,

@@ -40,8 +40,7 @@ def create_document(title: str, photo: dict, article_html: str, mock: bool = Fal
     # Le mode simulé vérifie l'assemblage sans créer de fichier distant.
     if mock:
         return {"id": "mock-google-doc-id", "name": title, "content": content}
-    # Les identifiants fixes par défaut correspondent au scénario Make fourni.
-    folder_id = setting("GOOGLE_DRIVE_FOLDER_ID", "10h6wxp52QjoMFJe0tGfc1h5l9G_R2iOz")
+    folder_id = setting("GOOGLE_DRIVE_FOLDER_ID")
     # L'API Drive convertit le média HTML importé en document Google Docs.
     from googleapiclient.http import MediaIoBaseUpload
     import io
