@@ -12,6 +12,7 @@ statut peut être basculé en `DRAFT` via la configuration.
 |---|---|---|
 | `modules/01_filter_sheets_rows.py` | Google Sheets `filterRows` (1) | Sélectionne une ligne A:H où F est vide, D rempli et H différent de `oui`. |
 | `modules/02_generate_article_gemini.py` | Gemini `createACompletionGeminiPro` (2) | Génère un article anglais d'au moins 1 000 mots en HTML. |
+| `plagiarism_checker.py` | Vérification locale | Compare les paragraphes générés aux articles publiés du corpus local avec des n-grammes. |
 | `modules/03_get_unsplash_photo.py` | Unsplash `getRandomPhoto` (4) | Cherche une photo de paysage et ses crédits. |
 | `modules/04_create_google_doc.py` | Google Docs `createADocument` (9) | Crée un document dans le dossier Drive cible. |
 | `modules/05_create_blogger_draft.py` | Blogger `ActionCreatePost` (5) | Crée un post `LIVE` par défaut ou `DRAFT` selon la configuration. |
@@ -46,6 +47,7 @@ complétez les valeurs nécessaires :
 | `GOOGLE_DRIVE_FOLDER_ID` | `.env.<profil>`; secret GitHub `<PREFIX>_DRIVE_FOLDER_ID` | `modules/04_create_google_doc.py`; ID du dossier cible. |
 | `BLOGGER_BLOG_ID` | `.env.<profil>`; secret GitHub `<PREFIX>_BLOG_ID` | `main.py`, `modules/05_create_blogger_draft.py` et client HTTP Blogger; ID du même blog. |
 | `BLOGGER_POST_STATUS` | `.env.<profil>`; secret GitHub facultatif `<PREFIX>_BLOGGER_POST_STATUS` | `modules/05_create_blogger_draft.py`; `LIVE` par défaut ou `DRAFT`. |
+| `PLAGIARISM_CORPUS_PATH` | `.env.<profil>` ou environnement; `data/published_articles.json` par défaut | `plagiarism_checker.py`; chemin du corpus JSON local des articles publiés. |
 | `BLOGGER_HTTP_TIMEOUT` / `BLOGGER_HTTP_RETRIES` | `.env.<profil>`; workflow écrit `40` et `2` | Client HTTP Blogger; secondes positives et nombre entier de reprises nul ou supérieur. |
 | `PUBLISH_INTERVAL_MINUTES` | `.env.<profil>`; workflow écrit `60` | `scheduler.py`; minutes, 60 par défaut (minimum 1). |
 | `BLOG_PROFILE` | Argument `--profile`, variable shell ou matrice Actions | `main.py`, `scheduler.py`, `modules/common.py` et `setup.sh`; sélectionne `.env.<profil>`. |
@@ -410,9 +412,21 @@ Remplacez `travel` par `automaintenance` pour tester ce profil.
   `Publication en attente`, G n'est pas écrasée et le détail est dans
   `blogger_error`; `blogger_status` conserve le statut demandé/créé et
   `blogger_lookup_status` indique l'état de la lecture HTTP.
+- Après Gemini, les paragraphes sont comparés au corpus local avec une similarité
+  cosinus sur les bigrammes/trigrammes (seuil par défaut : 0,25). Un article
+  détecté comme similaire n'est jamais publié automatiquement : il est enregistré
+  comme brouillon Blogger, la ligne Sheets passe à `Plagiat à vérifier` et une
+  colonne `Plagiat` contenant `À vérifier` est ajoutée à droite si elle n'existe pas.
+  Les colonnes déjà présentes ne sont pas déplacées.
+  Après révision du brouillon et du sujet source, l'opérateur peut vider le statut
+  F pour autoriser une nouvelle génération. Les articles dont Blogger confirme une URL
+  publique sont ajoutés à `data/published_articles.json`; ce fichier est ignoré
+  par Git. Sur un runner CI éphémère, configurez `PLAGIARISM_CORPUS_PATH` vers
+  un stockage persistant pour conserver l'historique entre les exécutions.
 - Le filtre renvoie A à H et `__ROW_NUMBER__`, avec limite 1 et tri croissant.
 - Les colonnes source sont A=Continent, B=Destination, C=Thème éditorial,
-  D=Titre, E=Angle suggéré, F=Status, G=Published URL et H=PartageFB.
+  D=Titre, E=Angle suggéré, F=Status, G=Published URL et H=PartageFB. La colonne
+  `Plagiat` est ajoutée à droite des colonnes existantes lors de la mise à jour.
 - La photo est insérée dans le document et centrée en haut du brouillon Blogger;
   les crédits Unsplash sont conservés dans le document.
 - Le module Google Docs importe le HTML par Drive avec le type MIME HTML afin de

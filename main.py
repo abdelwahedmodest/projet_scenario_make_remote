@@ -10,6 +10,8 @@ import os
 # sys permet de retourner un code d'échec au shell.
 import sys
 
+from plagiarism_checker import record_published_article, verify_article_uniqueness
+
 # Les journaux sont configurés une fois, avec heure, niveau et message.
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 # Le logger du pipeline évite les sorties brutes dispersées.
@@ -41,16 +43,40 @@ def run_pipeline(mock: bool = False) -> dict:
     LOGGER.info("Traitement de l'article : %s", row.get("D", ""))
     # Gemini rédige l'article anglais à partir des champs source.
     article = importlib.import_module(MODULES["2"]).run(row=row, mock=mock)
+    # La vérification a lieu avant la création de ressources ou tout envoi à Blogger.
+    plagiarism_check = verify_article_uniqueness(article)
+    plagiarism_flagged = not plagiarism_check["is_unique"]
+    if plagiarism_flagged:
+        LOGGER.warning(
+            "Publication automatique bloquée : similarité maximale %.3f; "
+            "l'article sera enregistré comme brouillon pour vérification.",
+            plagiarism_check["similarity_score"],
+        )
+        for flagged_segment in plagiarism_check["flagged_segments"]:
+            LOGGER.warning(
+                "Passage similaire (%.3f) — source %s : %s",
+                flagged_segment["similarity_score"],
+                flagged_segment["source"],
+                flagged_segment["segment"],
+            )
     # Unsplash fournit une photo paysage de la destination.
     photo = importlib.import_module(MODULES["3"]).run(row=row, mock=mock)
     # Drive crée le document d'archive HTML dans le dossier configuré.
     document = importlib.import_module(MODULES["4"]).run(
         row=row, photo=photo, article_html=article, mock=mock
     )
-    # Blogger publie le contenu en direct par défaut; BLOGGER_POST_STATUS peut garder un brouillon.
-    post = importlib.import_module(MODULES["5"]).run(
-        row=row, photo=photo, article_html=article, mock=mock
-    )
+    blogger_module = importlib.import_module(MODULES["5"])
+    if plagiarism_flagged:
+        post = blogger_module.create_post(
+            title=row.get("D") or row.get("Article title"),
+            photo=photo,
+            article_html=article,
+            status="DRAFT",
+            mock=mock,
+        )
+    else:
+        # Blogger publie en direct par défaut; BLOGGER_POST_STATUS peut garder un brouillon.
+        post = blogger_module.run(row=row, photo=photo, article_html=article, mock=mock)
     # L'adaptateur 6 appelle le client HTTP autonome et son .env dédié.
     blogger_post = importlib.import_module(MODULES["6"]).run(
         post_id=post["id"],
@@ -60,7 +86,10 @@ def run_pipeline(mock: bool = False) -> dict:
     )
     blogger_status = blogger_post.get("blogger_status") or blogger_post.get("status") or "UNKNOWN"
     published_url = blogger_post.get("published_url") or blogger_post.get("publishedURL")
-    if published_url:
+    if plagiarism_flagged:
+        sheet_status = "Plagiat à vérifier"
+        pipeline_status = "plagiarism_review"
+    elif published_url:
         sheet_status = "Publié"
         pipeline_status = "success"
     elif blogger_status == "DRAFT":
@@ -69,9 +98,19 @@ def run_pipeline(mock: bool = False) -> dict:
     else:
         sheet_status = "Publication en attente"
         pipeline_status = "pending"
+    if published_url and not mock and not plagiarism_flagged:
+        record_published_article(
+            article_text=article,
+            title=row.get("D") or row.get("Article title"),
+            source=published_url,
+        )
     # La colonne G est actualisée uniquement lorsque Blogger confirme une URL publique.
     update = importlib.import_module(MODULES["7"]).run(
-        row=row, published_url=published_url, status=sheet_status, mock=mock
+        row=row,
+        published_url=None if plagiarism_flagged else published_url,
+        status=sheet_status,
+        plagiarism_status="À vérifier" if plagiarism_flagged else "",
+        mock=mock,
     )
     # La synthèse des réponses permet de vérifier les ressources générées.
     result = {
@@ -84,6 +123,8 @@ def run_pipeline(mock: bool = False) -> dict:
         "published_url": published_url,
         "blogger_error": blogger_post.get("error"),
         "sheet_update": update,
+        "similarity_score": plagiarism_check["similarity_score"],
+        "flagged_segments": plagiarism_check["flagged_segments"],
     }
     # La fin du pipeline est explicitement consignée.
     LOGGER.info(
