@@ -6,6 +6,7 @@ from html import unescape
 
 from langdetect import DetectorFactory, detect_langs
 from langdetect.lang_detect_exception import LangDetectException
+from wordfreq import zipf_frequency
 
 DetectorFactory.seed = 0
 
@@ -34,6 +35,29 @@ def validate_french(text: str, field: str) -> None:
         raise ValueError(f"Langue indéterminée pour {field}.") from exc
     if not languages or languages[0].lang != "fr" or languages[0].prob < 0.8:
         raise ValueError(f"Le français est requis pour {field}.")
+
+
+# Les sigles techniques restent identiques dans plusieurs langues.
+TECHNICAL_ACRONYMS = {"ABS", "ESP", "EBD", "OBD", "OBDII", "ECU", "TPMS", "SUV", "LED"}
+
+
+def validate_french_label(label: str) -> None:
+    """Contrôle lexical des expressions courtes, pour lesquelles langdetect est instable."""
+    words = re.findall(r"[^\W\d_]+", label, flags=re.UNICODE)
+    has_french_word = False
+    for word in words:
+        if word in TECHNICAL_ACRONYMS or len(word) < 2:
+            continue
+        fr = zipf_frequency(word.lower(), "fr")
+        en = zipf_frequency(word.lower(), "en")
+        if en >= 3.0 and en - fr >= 1.2:
+            raise ValueError(f"Label non français à reformuler : {label[:80]}.")
+        if fr >= 2.5 or fr - en >= 1.0:
+            has_french_word = True
+    if not words or (not has_french_word and not all(
+        word in TECHNICAL_ACRONYMS for word in words
+    )):
+        raise ValueError(f"Label de langue incertaine à reformuler : {label[:80]}.")
 
 
 def normalize_description(value: object, *, title: str, french: bool = False) -> str:
@@ -89,7 +113,7 @@ def validate_article(data: dict, *, french: bool = False) -> dict:
         for key in ("title", "html", "description"):
             validate_french(result[key], key)
         for label in labels:
-            validate_french(label, "label")
+            validate_french_label(label)
         blocks = re.findall(
             r"<(?:p|h[1-6]|li)\b[^>]*>(.*?)</(?:p|h[1-6]|li)>",
             result["html"], flags=re.IGNORECASE | re.DOTALL,

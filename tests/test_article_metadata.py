@@ -2,7 +2,20 @@
 
 import unittest
 
-from modules.article_metadata import normalize_description, validate_article
+from modules.article_metadata import normalize_description, validate_article, validate_french_label
+
+
+class FrenchLabelTests(unittest.TestCase):
+    def test_short_french_and_technical_labels(self):
+        for label in ("système ABS", "capteurs de vitesse de roue", "voyants de freinage",
+                      "maintenance automobile", "ABS"):
+            with self.subTest(label=label):
+                validate_french_label(label)
+
+    def test_english_and_mixed_labels_are_rejected(self):
+        for label in ("wheel speed sensors", "warning light", "capteurs wheel speed"):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                validate_french_label(label)
 
 
 class DescriptionTests(unittest.TestCase):

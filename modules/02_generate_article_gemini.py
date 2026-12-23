@@ -39,7 +39,9 @@ def build_prompt(row: dict) -> str:
         language = (
             "Pour Auto Maintenance 360, écris STRICTEMENT en français le titre, "
             "tout le corps HTML, la description et chaque label. Traduis le titre "
-            "source si nécessaire. N'utilise aucun passage anglais."
+            "source si nécessaire. Utilise des labels français explicites, par exemple "
+            "« capteurs de vitesse de roue », « système ABS », « voyants de freinage ». "
+            "Les sigles techniques usuels peuvent être conservés. N'utilise aucun passage anglais."
         )
     else:
         language = "Rédige en anglais le titre, le corps HTML, la description et les labels."
@@ -148,11 +150,15 @@ def generate_article(row: dict, mock: bool = False) -> dict:
     try:
         return _parse_generated_article(response)
     except ValueError as error:
-        LOGGER.warning("Réponse Gemini invalide, nouvelle tentative de correction : %s", error)
+        reason = str(error)
+        LOGGER.warning("Réponse Gemini invalide, nouvelle tentative de correction : %s", reason)
 
     # Une seule nouvelle demande pour éviter de publier un article incomplet.
     correction = (
         prompt + "\nCorrection requise. Retourne un JSON complet conforme au schéma. "
+        f"Motif du rejet précédent : {reason} "
+        "Pour Auto Maintenance 360, traduis chaque label en français, "
+        "y compris les noms techniques, en conservant les sigles usuels. "
         "La description doit faire 120 à 155 caractères, espaces compris. "
         "Respecte la langue du profil et renseigne tous les champs."
     )

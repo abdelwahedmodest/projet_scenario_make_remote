@@ -103,6 +103,29 @@ class GeminiFallbackTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
 
     @patch.object(gemini, "setting", return_value="test-key")
+    @patch.object(gemini, "is_automaintenance", return_value=True)
+    @patch.object(gemini.requests, "post")
+    def test_english_label_is_reported_in_correction(self, post, _auto, _setting):
+        valid = {
+            "title": "Conseils pour entretenir sa voiture au quotidien",
+            "html": "<h2>Entretien courant</h2><p>Vérifiez régulièrement les niveaux de votre voiture.</p>",
+            "description": "Découvrez les vérifications courantes pour entretenir votre voiture au quotidien.",
+            "labels": ["entretien automobile", "système ABS", "capteurs de vitesse de roue"],
+        }
+        invalid = {**valid, "labels": ["entretien automobile", "système ABS", "wheel speed sensors"]}
+
+        def success(article):
+            return _response(200, {"candidates": [{"content": {"parts": [{"text": json.dumps(article)}]}}]})
+
+        post.side_effect = [success(invalid), success(valid)]
+        with self.assertLogs(gemini.LOGGER, level="WARNING"):
+            result = gemini.generate_article(self.row)
+        self.assertEqual(result["labels"], valid["labels"])
+        correction = post.call_args_list[1].kwargs["json"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("wheel speed sensors", correction)
+        self.assertEqual(post.call_count, 2)
+
+    @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.time, "sleep")
     @patch.object(gemini.requests, "post")
     def test_full_model_pass_retries_after_all_models_return_503(
