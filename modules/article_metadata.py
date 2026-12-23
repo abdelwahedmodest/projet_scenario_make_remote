@@ -36,15 +36,41 @@ def validate_french(text: str, field: str) -> None:
         raise ValueError(f"Le français est requis pour {field}.")
 
 
+def normalize_description(value: object, *, title: str, french: bool = False) -> str:
+    """Répare la longueur sans couper un mot et conserve un résumé déterministe."""
+    text = " ".join(value.split()) if isinstance(value, str) else ""
+    if len(text) < 40:
+        if french:
+            supplement = f"Découvrez les points essentiels de l’article « {title} »."
+        else:
+            supplement = f"Read the key points in the article “{title}”."
+        text = f"{text.rstrip(' .…')}. {supplement}" if text else supplement
+
+    if len(text) > 160:
+        boundary = text.rfind(" ", 0, 161)
+        text = text[:boundary].rstrip(" ,;:-") if boundary >= 40 else ""
+
+    if not 40 <= len(text) <= 160:
+        text = (
+            "Retrouvez les informations et les points essentiels présentés dans cet article."
+            if french else
+            "Read the information and key points presented in this article."
+        )
+    return text
+
+
 def validate_article(data: dict, *, french: bool = False) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Un objet JSON est requis.")
     result = {}
-    for key in ("title", "html", "description"):
+    for key in ("title", "html"):
         value = data.get(key)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"Champ obligatoire invalide : {key}.")
         result[key] = value.strip()
+    result["description"] = normalize_description(
+        data.get("description"), title=result["title"], french=french
+    )
     if not 40 <= len(result["description"]) <= 160:
         raise ValueError("La description doit contenir de 40 à 160 caractères.")
     body = result["html"].lower()

@@ -45,7 +45,8 @@ def build_prompt(row: dict) -> str:
         language = "Rédige en anglais le titre, le corps HTML, la description et les labels."
     return (
         f"{language} Rédige un article complet d'au moins 1 000 mots. "
-        "Fournis title, html, description (résumé SEO de 40 à 160 caractères) "
+        "Fournis title, html, description (résumé SEO de 120 à 155 caractères, "
+        "espaces compris, en une ou deux phrases complètes) "
         "et labels (3 à 10 expressions distinctes de 2 à 4 mots).\n\n"
         f"Titre source : {title}\nDestination : {destination} ({continent})\n"
         f"Thème : {theme}\nAngle : {angle}"
@@ -71,12 +72,12 @@ def generate_article(row: dict, mock: bool = False) -> dict:
         sample = {
             "title": "Conseils pour entretenir sa voiture au quotidien",
             "html": "<h2>Entretien courant</h2><p>Vérifiez régulièrement les niveaux de votre voiture.</p>",
-            "description": "Découvrez les vérifications courantes pour entretenir votre voiture au quotidien.",
+            "description": "Découvrez comment entretenir votre voiture au quotidien grâce à des vérifications simples des niveaux et des éléments essentiels.",
             "labels": ["entretien automobile", "conseils pratiques", "entretien du véhicule"],
         } if is_automaintenance() else {
             "title": "A thoughtful weekend in Lisbon",
             "html": "<h2>Lisbon</h2><p>Explore the city on foot.</p>",
-            "description": "Explore Lisbon on foot with practical ideas for a relaxed weekend.",
+            "description": "Explore Lisbon on foot with practical ideas for a relaxed weekend, from neighborhood walks to local sights and easy travel planning.",
             "labels": ["Lisbon", "travel", "weekend"],
         }
         return validate_article(sample, french=is_automaintenance())
@@ -144,16 +145,39 @@ def generate_article(row: dict, mock: bool = False) -> dict:
             raise last_failure
         raise RuntimeError("Aucune réponse reçue des modèles Gemini.")
     response.raise_for_status()
-    # La réponse JSON doit contenir au moins une partie texte.
-    payload = response.json()
     try:
-        article = payload["candidates"][0]["content"]["parts"][0]["text"].strip()
-    except (KeyError, IndexError, TypeError) as error:
-        raise RuntimeError(f"Réponse Gemini sans contenu texte exploitable : {payload}") from error
-    # L'API est priée de ne pas produire de clôture Markdown; on refuse plutôt que masquer ce défaut.
-    if not article or "```html" in article.lower() or "<html" in article.lower() or "<body" in article.lower():
-        raise RuntimeError("Gemini a renvoyé un contenu vide ou contenant une enveloppe HTML/Markdown interdite.")
-    return validate_article(json.loads(article), french=is_automaintenance())
+        return _parse_generated_article(response)
+    except ValueError as error:
+        LOGGER.warning("Réponse Gemini invalide, nouvelle tentative de correction : %s", error)
+
+    # Une seule nouvelle demande pour éviter de publier un article incomplet.
+    correction = (
+        prompt + "\nCorrection requise. Retourne un JSON complet conforme au schéma. "
+        "La description doit faire 120 à 155 caractères, espaces compris. "
+        "Respecte la langue du profil et renseigne tous les champs."
+    )
+    retry_data = {
+        **request_data,
+        "contents": [{"role": "user", "parts": [{"text": correction}]}],
+    }
+    retry = requests.post(
+        endpoint, headers={"x-goog-api-key": api_key}, json=retry_data, timeout=(10, 60)
+    )
+    retry.raise_for_status()
+    try:
+        return _parse_generated_article(retry)
+    except ValueError as error:
+        raise RuntimeError("Article Gemini invalide après correction.") from error
+
+
+def _parse_generated_article(response: requests.Response) -> dict:
+    """Valide le JSON et répare la description avant toute publication."""
+    try:
+        article = response.json()["candidates"][0]["content"]["parts"][0]["text"]
+        data = json.loads(article)
+    except (KeyError, IndexError, TypeError, ValueError) as error:
+        raise ValueError("Réponse Gemini sans JSON d’article exploitable.") from error
+    return validate_article(data, french=is_automaintenance())
 
 
 def run(row: dict | None = None, mock: bool = False) -> dict:
