@@ -1,5 +1,6 @@
 import importlib
 import json
+import os
 import unittest
 from unittest.mock import call, patch
 
@@ -7,6 +8,14 @@ import requests
 
 
 gemini = importlib.import_module("modules.02_generate_article_gemini")
+
+
+VALID_ARTICLE = {
+    "title": "A thoughtful weekend in Lisbon",
+    "html": "<p>Article</p>",
+    "description": "Explore Lisbon on foot with practical ideas for a relaxed weekend.",
+    "labels": ["Lisbon travel", "weekend walks", "local sights"],
+}
 
 
 def _response(status_code, payload):
@@ -17,6 +26,7 @@ def _response(status_code, payload):
     return response
 
 
+@patch.dict(os.environ, {"BLOG_PROFILE": "travel"})
 class GeminiFallbackTests(unittest.TestCase):
     def setUp(self):
         self.row = {
@@ -34,14 +44,14 @@ class GeminiFallbackTests(unittest.TestCase):
             _response(503, {"error": {"message": "Service unavailable"}}),
             _response(
                 200,
-                {"candidates": [{"content": {"parts": [{"text": "<p>Article</p>"}]}}]},
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(VALID_ARTICLE)}]}}]},
             ),
         ]
 
         with self.assertLogs(gemini.LOGGER, level="WARNING"):
             article = gemini.generate_article(self.row)
 
-        self.assertEqual(article, "<p>Article</p>")
+        self.assertEqual(article["html"], VALID_ARTICLE["html"])
         self.assertIn("/models/gemini-3.5-flash-lite:", post.call_args_list[0].args[0])
         self.assertIn("/models/gemini-3.8-flash:", post.call_args_list[1].args[0])
 
@@ -52,7 +62,7 @@ class GeminiFallbackTests(unittest.TestCase):
             _response(403, {"error": {"message": "RESOURCE_EXHAUSTED: quota exceeded"}}),
             _response(
                 200,
-                {"candidates": [{"content": {"parts": [{"text": "<p>Article</p>"}]}}]},
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(VALID_ARTICLE)}]}}]},
             ),
         ]
 
@@ -69,16 +79,28 @@ class GeminiFallbackTests(unittest.TestCase):
             requests.exceptions.ReadTimeout("read timed out"),
             _response(
                 200,
-                {"candidates": [{"content": {"parts": [{"text": "<p>Article</p>"}]}}]},
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(VALID_ARTICLE)}]}}]},
             ),
         ]
 
         with self.assertLogs(gemini.LOGGER, level="WARNING"):
             article = gemini.generate_article(self.row)
 
-        self.assertEqual(article, "<p>Article</p>")
+        self.assertEqual(article["html"], VALID_ARTICLE["html"])
         self.assertEqual(post.call_args_list[0].kwargs["timeout"], (10, 60))
         self.assertIn("/models/gemini-3.8-flash:", post.call_args_list[1].args[0])
+
+    @patch.object(gemini, "setting", return_value="test-key")
+    @patch.object(gemini.requests, "post")
+    def test_invalid_json_retries_once(self, post, _setting):
+        def success(text):
+            return _response(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+        post.side_effect = [success("invalid JSON"), success(json.dumps(VALID_ARTICLE))]
+        with self.assertLogs(gemini.LOGGER, level="WARNING"):
+            article = gemini.generate_article(self.row)
+        self.assertEqual(article["html"], VALID_ARTICLE["html"])
+        self.assertEqual(post.call_count, 2)
 
     @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.time, "sleep")
@@ -98,14 +120,14 @@ class GeminiFallbackTests(unittest.TestCase):
             *unavailable_responses,
             _response(
                 200,
-                {"candidates": [{"content": {"parts": [{"text": "<p>Article</p>"}]}}]},
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(VALID_ARTICLE)}]}}]},
             ),
         ]
 
         with self.assertLogs(gemini.LOGGER, level="WARNING"):
             article = gemini.generate_article(self.row)
 
-        self.assertEqual(article, "<p>Article</p>")
+        self.assertEqual(article["html"], VALID_ARTICLE["html"])
         self.assertEqual(post.call_count, model_count + 1)
         self.assertEqual(sleep.call_args_list, [call(5)])
         self.assertIn("/models/gemini-3.5-flash-lite:", post.call_args_list[-1].args[0])

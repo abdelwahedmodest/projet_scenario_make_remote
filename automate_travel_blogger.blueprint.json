@@ -392,6 +392,24 @@
             }
         },
         {
+            "id": 11,
+            "module": "util:SetVariable2",
+            "version": 1,
+            "parameters": {},
+            "mapper": {
+                "name": "blog_profile",
+                "scope": "roundtrip",
+                "value": "travel"
+            },
+            "metadata": {
+                "designer": {
+                    "x": 150,
+                    "y": 0,
+                    "name": "Profil éditorial"
+                }
+            }
+        },
+        {
             "id": 2,
             "module": "gemini-ai:createACompletionGeminiPro",
             "version": 1,
@@ -405,7 +423,7 @@
                         "role": "user",
                         "parts": [
                             {
-                                "text": "Rédige un article de blog voyage complet en ANGLAIS (1 000 mots minimum) en HTML propre (<h2>, <h3>, <p>, <ul>, sans balises <html> ni <body>).\n\n    Titre d'origine : {{1.Article}}{{title}}\n\n    Destination : {{1.Destination / geographic}}{{focus}} ({{1.Continent}})\n\n    Thème : {{1.Editorial}}{{theme}}\n\n    Angle : {{1.Suggested}}{{article}}{{angle}}",
+                                "text": "Profil éditorial : {{11.value}}.\n\nRetourne uniquement un objet JSON avec title (titre), html (fragment HTML sans balises html/body), description (résumé SEO de 40 à 160 caractères), labels (tableau de 3 à 10 expressions distinctes). Rédige au moins 1 000 mots avec des sections h2, h3, p et ul.\nSi le profil est automaintenance, rédige STRICTEMENT en français le titre, chaque paragraphe, la description et chaque label. Traduis le titre source si nécessaire. Pour le profil travel, rédige en anglais.\n\nTitre source : {{1.Article}}{{title}}\nDestination : {{1.Destination / geographic}}{{focus}} ({{1.Continent}})\nThème : {{1.Editorial}}{{theme}}\nAngle : {{1.Suggested}}{{article}}{{angle}}",
                                 "type": "text"
                             }
                         ]
@@ -421,7 +439,7 @@
                 "system_instruction": {
                     "parts": [
                         {
-                            "text": "Tu es un rédacteur web expert en tourisme et voyage. Tu écris des articles captivants, bien structurés pour le SEO, avec un ton inspirant et des conseils pratiques concrets. Tu réponds uniquement avec le contenu HTML demandé, sans texte d'introduction ni balises markdown ```html."
+                            "text": "Tu rédiges des articles éditoriaux structurés. Réponds uniquement avec un objet JSON valide contenant title, html, description et labels. Respecte la langue du profil demandé."
                         }
                     ]
                 }
@@ -955,6 +973,31 @@
             }
         },
         {
+            "id": 10,
+            "module": "json:ParseJSON",
+            "version": 1,
+            "parameters": {
+                "type": ""
+            },
+            "mapper": {
+                "json": "{{2.result}}"
+            },
+            "metadata": {
+                "designer": {
+                    "x": 450,
+                    "y": 0,
+                    "name": "Lire les métadonnées JSON"
+                },
+                "parameters": [
+                    {
+                        "name": "type",
+                        "type": "udt",
+                        "label": "Data structure"
+                    }
+                ]
+            }
+        },
+        {
             "id": 4,
             "module": "unsplash:getRandomPhoto",
             "version": 1,
@@ -1076,10 +1119,10 @@
                 "__IMTCONN__": 13550273
             },
             "mapper": {
-                "name": "{{1.`3`}}",
+                "name": "{{10.title}}",
                 "footer": false,
                 "header": false,
-                "content": "<div class=\"separator\" style=\"clear: both;\"><a href=\"https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgfaG3cdd9rWiKNwJqJyBufyAju-Pav2QN48rw61Hr9P_U_XGFu1gh4hzxNmjXXsf_mUYFnaPBE7_mZxuIqj4DmLJVu_6GZnYm6R4imMUTDAzhmDIjqXE1aPQ4y8H6hxYugaefwAqcyjqjb0I2Ap_Ksgd45Hm0dmhHnYOqP5ztL5d5_4VGQoPtVEcoGpVw/s1600/ME.png\" style=\"display: block; padding: 1em 0px; text-align: center;\"><img alt=\"\" border=\"0\" data-original-height=\"768\" data-original-width=\"1366\" src=\"\" /></a></div><p>&nbsp;</p><article class=\"travel-blog-post\">\n{{4.urls.regular}}\n\n{{2.result}}",
+                "content": "<div class=\"separator\" style=\"clear: both;\"><a href=\"https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgfaG3cdd9rWiKNwJqJyBufyAju-Pav2QN48rw61Hr9P_U_XGFu1gh4hzxNmjXXsf_mUYFnaPBE7_mZxuIqj4DmLJVu_6GZnYm6R4imMUTDAzhmDIjqXE1aPQ4y8H6hxYugaefwAqcyjqjb0I2Ap_Ksgd45Hm0dmhHnYOqP5ztL5d5_4VGQoPtVEcoGpVw/s1600/ME.png\" style=\"display: block; padding: 1em 0px; text-align: center;\"><img alt=\"\" border=\"0\" data-original-height=\"768\" data-original-width=\"1366\" src=\"\" /></a></div><p>&nbsp;</p><article class=\"travel-blog-post\">\n{{4.urls.regular}}\n\n<p>{{10.description}}</p>\n{{10.html}}",
                 "folderId": "/1hAPQWGaActYASme3PQuE4CL9OCGHD3dy/10h6wxp52QjoMFJe0tGfc1h5l9G_R2iOz",
                 "destination": "drive"
             },
@@ -1182,11 +1225,11 @@
                 "account": 13523336
             },
             "mapper": {
-                "title": "{{1.`3`}}",
+                "title": "{{10.title}}",
                 "blogId": "7160275187958094436",
-                "labels": [],
+                "labels": "{{10.labels}}",
                 "status": "draft",
-                "content": "<div style=\"text-align: center; margin-bottom: 20px;\">\n  <img src=\"{{4.urls.regular}}\" alt=\"{{1.`3`}}\" style=\"max-width: 100%; height: auto; border-radius: 8px;\" />\n</div>\n\n{{2.result}}",
+                "content": "<div style=\"text-align: center; margin-bottom: 20px;\">\n  <img src=\"{{4.urls.regular}}\" alt=\"{{10.title}}\" style=\"max-width: 100%; height: auto; border-radius: 8px;\" />\n</div>\n\n<p>{{10.description}}</p>\n{{10.html}}",
                 "location": {
                     "lat": "",
                     "lng": "",

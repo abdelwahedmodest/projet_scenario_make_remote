@@ -41,15 +41,18 @@ def run_pipeline(mock: bool = False) -> dict:
     LOGGER.info("Traitement de l'article : %s", row.get("D", ""))
     # Gemini rédige l'article anglais à partir des champs source.
     article = importlib.import_module(MODULES["2"]).run(row=row, mock=mock)
+    # Le titre généré et les métadonnées accompagnent le corps de l'article.
+    publication_row = {**row, "D": article["title"]}
     # Unsplash fournit une photo paysage de la destination.
     photo = importlib.import_module(MODULES["3"]).run(row=row, mock=mock)
     # Drive crée le document d'archive HTML dans le dossier configuré.
     document = importlib.import_module(MODULES["4"]).run(
-        row=row, photo=photo, article_html=article, mock=mock
+        row=publication_row, photo=photo, article_html=article["html"], mock=mock
     )
     # Blogger publie le contenu en direct par défaut; BLOGGER_POST_STATUS peut garder un brouillon.
     post = importlib.import_module(MODULES["5"]).run(
-        row=row, photo=photo, article_html=article, mock=mock
+        row=publication_row, photo=photo, article_html=article["html"],
+        description=article["description"], labels=article["labels"], mock=mock
     )
     # L'adaptateur 6 appelle le client HTTP autonome et son .env dédié.
     blogger_post = importlib.import_module(MODULES["6"]).run(
