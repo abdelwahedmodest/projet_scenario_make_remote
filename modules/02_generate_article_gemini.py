@@ -1,10 +1,12 @@
 """Module 2 : génère l'article anglais en HTML avec l'API Gemini."""
 # Les imports fournissent le client HTTP, les données requises et les paramètres.
+import json
 import logging
 import time
 
 import requests
 from modules.common import require_text, setting
+from modules.article_metadata import ARTICLE_SCHEMA, is_automaintenance, validate_article
 
 LOGGER = logging.getLogger(__name__)
 
@@ -20,32 +22,33 @@ FALLBACK_MODELS = (
 )
 MAX_MODEL_PASSES = 3
 RETRY_BACKOFF_SECONDS = (5, 15)
-# L'instruction système impose un HTML de blog propre, sans document HTML complet.
 SYSTEM_INSTRUCTION = (
-    "Tu es un rédacteur web expert en tourisme et voyage. Tu écris des articles "
-    "captivants, bien structurés pour le SEO, avec un ton inspirant et des conseils "
-    "pratiques concrets. Tu réponds uniquement avec le contenu HTML demandé, sans "
-    "texte d'introduction ni balises markdown ```html. Utilise des balises <h2>, "
-    "<h3>, <p> et <ul> lorsque pertinent, et n'inclus aucune balise <html> ou <body>."
+    "Tu rédiges des articles éditoriaux structurés. Réponds uniquement avec un objet "
+    "JSON conforme au schéma demandé. Le champ html contient un fragment HTML propre "
+    "avec des balises h2, h3, p et ul, sans enveloppe html ou body."
 )
 
 
 def build_prompt(row: dict) -> str:
-    """Compose le prompt fidèle au blueprint à partir des colonnes de la feuille."""
-    # Les champs du blueprint sont A=Continent, B=Destination, C=Thème, D=Titre et E=Angle.
-    # Les en-têtes alternatifs descriptifs sont aussi acceptés pour les appels externes.
     title = require_text(row.get("D") or row.get("Article title"), "Article title")
     destination = require_text(row.get("B") or row.get("Destination / geographic focus"), "Destination")
     continent = require_text(row.get("A") or row.get("Continent"), "Continent")
     theme = require_text(row.get("C") or row.get("Editorial theme"), "Editorial theme")
     angle = require_text(row.get("E") or row.get("Suggested article angle"), "Suggested angle")
-    # Le prompt exige l'anglais et un minimum de 1 000 mots, comme le scénario Make.
+    if is_automaintenance():
+        language = (
+            "Pour Auto Maintenance 360, écris STRICTEMENT en français le titre, "
+            "tout le corps HTML, la description et chaque label. Traduis le titre "
+            "source si nécessaire. N'utilise aucun passage anglais."
+        )
+    else:
+        language = "Rédige en anglais le titre, le corps HTML, la description et les labels."
     return (
-        "Write a complete travel blog article in ENGLISH (at least 1,000 words) "
-        "as clean HTML using <h2>, <h3>, <p>, and <ul>, without <html>, <body>, "
-        "or ```html fences.\n\n"
-        f"Original title: {title}\nDestination: {destination} ({continent})\n"
-        f"Editorial theme: {theme}\nSuggested angle: {angle}"
+        f"{language} Rédige un article complet d'au moins 1 000 mots. "
+        "Fournis title, html, description (résumé SEO de 40 à 160 caractères) "
+        "et labels (3 à 10 expressions distinctes de 2 à 4 mots).\n\n"
+        f"Titre source : {title}\nDestination : {destination} ({continent})\n"
+        f"Thème : {theme}\nAngle : {angle}"
     )
 
 
@@ -59,24 +62,31 @@ def is_retryable_response(response: requests.Response) -> bool:
     return "quota" in error_text or "resource_exhausted" in error_text
 
 
-def generate_article(row: dict, mock: bool = False) -> str:
+def generate_article(row: dict, mock: bool = False) -> dict:
     """Demande à Gemini un article et renvoie uniquement son contenu textuel."""
     # Le prompt est aussi validé en mode simulé pour vérifier les données d'entrée.
     prompt = build_prompt(row)
     # Le mock évite tout coût API tout en donnant un contenu HTML exploitable en test.
     if mock:
-        return (
-            "<h2>A thoughtful weekend in Lisbon</h2>"
-            "<p>Discover the city's neighborhoods, food, viewpoints, and practical tips.</p>"
-            "<h3>Plan a relaxed itinerary</h3><ul><li>Explore on foot.</li></ul>"
-        )
+        sample = {
+            "title": "Conseils pour entretenir sa voiture au quotidien",
+            "html": "<h2>Entretien courant</h2><p>Vérifiez régulièrement les niveaux de votre voiture.</p>",
+            "description": "Découvrez les vérifications courantes pour entretenir votre voiture au quotidien.",
+            "labels": ["entretien automobile", "conseils pratiques", "entretien du véhicule"],
+        } if is_automaintenance() else {
+            "title": "A thoughtful weekend in Lisbon",
+            "html": "<h2>Lisbon</h2><p>Explore the city on foot.</p>",
+            "description": "Explore Lisbon on foot with practical ideas for a relaxed weekend.",
+            "labels": ["Lisbon", "travel", "weekend"],
+        }
+        return validate_article(sample, french=is_automaintenance())
     # La clé API est conservée dans .env et jamais inscrite dans le code source.
     api_key = setting("GEMINI_API_KEY")
     # La requête contient l'instruction système et le prompt utilisateur séparément.
     request_data = {
         "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "text/plain"},
+        "generationConfig": {"responseMimeType": "application/json", "responseSchema": ARTICLE_SCHEMA},
     }
     # Le modèle principal est suivi des secours, sans le répéter dans la séquence.
     models = [MODEL_NAME] + [model for model in FALLBACK_MODELS if model != MODEL_NAME]
@@ -143,11 +153,10 @@ def generate_article(row: dict, mock: bool = False) -> str:
     # L'API est priée de ne pas produire de clôture Markdown; on refuse plutôt que masquer ce défaut.
     if not article or "```html" in article.lower() or "<html" in article.lower() or "<body" in article.lower():
         raise RuntimeError("Gemini a renvoyé un contenu vide ou contenant une enveloppe HTML/Markdown interdite.")
-    # Le HTML prêt à être envoyé au document et au brouillon Blogger est renvoyé.
-    return article
+    return validate_article(json.loads(article), french=is_automaintenance())
 
 
-def run(row: dict | None = None, mock: bool = False) -> str:
+def run(row: dict | None = None, mock: bool = False) -> dict:
     """Point d'entrée du module, avec ligne de démonstration autonome."""
     # Une ligne de test cohérente permet d'exécuter le module indépendamment.
     sample = row or {

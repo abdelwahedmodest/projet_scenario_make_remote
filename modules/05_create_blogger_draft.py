@@ -21,56 +21,74 @@ def build_post_content(title: str, photo: dict, article_html: str) -> str:
     return f"{header}\n\n{article_html}"
 
 
+from modules.article_metadata import is_automaintenance, validate_article
+
+
+def build_post_body(title: str, photo: dict, article_html: str,
+                    description: str, labels: list[str]) -> dict:
+    """Construit uniquement les champs pris en charge par Blogger."""
+    article = validate_article({
+        "title": title, "html": article_html,
+        "description": description, "labels": labels,
+    }, french=is_automaintenance())
+    summary = (
+        '<p class="article-summary">'
+        + escape(article["description"])
+        + "</p>"
+    )
+    return {
+        "title": article["title"],
+        "content": build_post_content(
+            article["title"], photo, summary + "\n" + article["html"]
+        ),
+        "labels": article["labels"],
+    }
+
+
 def create_post(
-    title: str,
-    photo: dict,
-    article_html: str,
-    status: str = "LIVE",
-    mock: bool = False,
+    title: str, photo: dict, article_html: str, status: str = "LIVE",
+    mock: bool = False, *, description: str, labels: list[str],
 ) -> dict:
-    """Crée un post Blogger en direct ou en brouillon et retourne sa réponse."""
-    # Le contenu est rendu avant l'appel externe pour isoler les erreurs de données.
-    content = build_post_content(title, photo, article_html)
-    # Seuls les statuts Blogger pris en charge sont acceptés.
+    """Crée un post avec ses labels et son résumé dans le contenu."""
     status = require_text(status, "Blogger post status").upper()
     if status not in {"LIVE", "DRAFT"}:
         raise ValueError("BLOGGER_POST_STATUS doit être LIVE ou DRAFT.")
-    # Le mode test représente la réponse Blogger sans créer de ressource distante.
+    body = build_post_body(title, photo, article_html, description, labels)
     if mock:
-        return {"id": "mock-blogger-post-id", "title": title, "status": status, "content": content}
-    blog_id = setting("BLOGGER_BLOG_ID")
-    # Le client Blogger utilise l'API v3 et nécessite un compte OAuth Google autorisé.
+        return {"id": "mock-blogger-post-id", "status": status, **body}
     blogger = google_api("blogger", "v3")
-    # L'option isDraft et le statut du post sont gardés cohérents.
     response = blogger.posts().insert(
-        blogId=blog_id,
-        body={"title": title, "content": content, "labels": [], "status": status},
-        isDraft=status == "DRAFT",
+        blogId=setting("BLOGGER_BLOG_ID"), body=body, isDraft=status == "DRAFT",
     ).execute()
-    # L'absence d'ID indique un échec même si l'API n'a pas levé d'exception HTTP.
     if not response.get("id"):
-        raise RuntimeError(f"Blogger n'a pas renvoyé l'identifiant du post : {response}")
-    # Le statut demandé est la référence si l'API ne le renvoie pas dans sa réponse.
-    if not response.get("status"):
-        response["status"] = status
-    # L'objet complet, incluant l'ID du post, est transmis à l'étape HTTP suivante.
+        raise RuntimeError("Blogger n'a pas renvoyé l'identifiant du post.")
+    response.setdefault("status", status)
     return response
 
 
-def create_draft(title: str, photo: dict, article_html: str, mock: bool = False) -> dict:
-    """Conserve l'interface historique pour créer explicitement un brouillon."""
-    return create_post(title, photo, article_html, status="DRAFT", mock=mock)
+def create_draft(title: str, photo: dict, article_html: str, mock: bool = False,
+                 *, description: str, labels: list[str]) -> dict:
+    return create_post(title, photo, article_html, status="DRAFT", mock=mock,
+                       description=description, labels=labels)
 
 
-def run(row: dict | None = None, photo: dict | None = None, article_html: str | None = None, mock: bool = False) -> dict:
-    """Point d'entrée du module, avec publication LIVE par défaut."""
-    # Les données factices sont limitées au lancement explicite ou au test de module.
-    sample_row = row or {"D": "A Weekend in Lisbon"}
-    sample_photo = photo or {"url": "https://images.unsplash.com/demo"}
-    sample_article = article_html or "<h2>Lisbon</h2><p>A sample travel article.</p>"
-    # Le nom original de l'article reste le titre du post Blogger.
-    title = sample_row.get("D") or sample_row.get("Article title")
-    # LIVE permet au module HTTP suivant de récupérer une URL publique par défaut.
+def run(row: dict | None = None, photo: dict | None = None,
+        article_html: str | None = None, mock: bool = False, *,
+        description: str | None = None, labels: list[str] | None = None) -> dict:
+    """Point d'entrée du module, avec données de démonstration en mode mock."""
+    if mock and row is None:
+        if is_automaintenance():
+            row = {"D": "Conseils pour entretenir sa voiture au quotidien"}
+            article_html = "<h2>Entretien courant</h2><p>Vérifiez les niveaux de votre voiture.</p>"
+            description = "Découvrez les vérifications courantes pour entretenir votre voiture."
+            labels = ["entretien automobile", "conseils pratiques", "entretien du véhicule"]
+        else:
+            row = {"D": "A thoughtful weekend in Lisbon"}
+            article_html = "<h2>Lisbon</h2><p>Explore the city on foot.</p>"
+            description = "Explore Lisbon on foot with practical ideas for a relaxed weekend."
+            labels = ["Lisbon", "travel", "weekend"]
+    photo = photo or {"url": "https://images.unsplash.com/demo"}
+    title = (row or {}).get("D") or (row or {}).get("Article title")
     status = "LIVE" if mock else setting("BLOGGER_POST_STATUS", "LIVE").upper()
-    # La réponse Blogger donne l'identifiant nécessaire à la récupération de l'URL.
-    return create_post(title, sample_photo, sample_article, status=status, mock=mock)
+    return create_post(title, photo, article_html or "", status=status, mock=mock,
+                       description=description or "", labels=labels or [])
