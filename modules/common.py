@@ -27,7 +27,7 @@ GOOGLE_SCOPES = [
 ]
 
 
-def load_profile_environment(profile: str | None = None) -> Path:
+def load_profile_environment(profile: str | None = None, *, allow_missing: bool = False) -> Path:
     """Charge le fichier d'environnement du profil actif, ou .env par défaut."""
     selected_profile = profile if profile is not None else os.getenv("BLOG_PROFILE")
     if selected_profile:
@@ -37,7 +37,7 @@ def load_profile_environment(profile: str | None = None) -> Path:
                 "tirets ou tirets bas."
             )
         env_file = PROJECT_ROOT / f".env.{selected_profile}"
-        if not env_file.is_file():
+        if not env_file.is_file() and not allow_missing:
             raise FileNotFoundError(
                 f"Profil Blogger « {selected_profile} » introuvable : "
                 f"le fichier {env_file.name} n'existe pas."
@@ -49,7 +49,7 @@ def load_profile_environment(profile: str | None = None) -> Path:
     return env_file
 
 
-ENV_FILE = load_profile_environment()
+ENV_FILE = load_profile_environment(allow_missing=os.getenv("BLOG_MOCK") == "1")
 
 
 def setting(name: str, default: str = "") -> str:
