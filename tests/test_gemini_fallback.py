@@ -51,10 +51,15 @@ class FrenchValidationTests(unittest.TestCase):
             validate_article(article, french=True)
 
 
-@patch.dict(os.environ, {"BLOG_PROFILE": "automaintenance", "GEMINI_FALLBACK_MODEL": "test-fallback"})
+@patch.dict(os.environ, {
+    "BLOG_PROFILE": "automaintenance", "GEMINI_MODEL": "test-primary",
+    "GEMINI_FALLBACK_MODEL": "test-fallback", "GEMINI_MAX_RETRIES": "2",
+    "GEMINI_FALLBACK_MAX_RETRIES": "2",
+    "GEMINI_CONNECT_TIMEOUT": "5", "GEMINI_READ_TIMEOUT": "28",
+})
 class GeminiRetryTests(unittest.TestCase):
     @patch.object(gemini, "setting", return_value="test-key")
-    @patch.object(gemini.requests, "post")
+    @patch.object(gemini.requests.Session, "post")
     def test_english_label_is_reported_in_correction(self, post, _setting):
         invalid = {**FRENCH, "labels": ["entretien automobile", "système ABS", "wheel speed sensors"]}
         post.side_effect = [response(200, invalid), response(200, FRENCH)]
@@ -65,7 +70,7 @@ class GeminiRetryTests(unittest.TestCase):
 
     @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.time, "sleep")
-    @patch.object(gemini.requests, "post")
+    @patch.object(gemini.requests.Session, "post")
     def test_timeout_and_quota_are_retried(self, post, sleep, _setting):
         quota = response(403)
         quota._content = b'{"error": {"message": "RESOURCE_EXHAUSTED quota"}}'
@@ -76,7 +81,7 @@ class GeminiRetryTests(unittest.TestCase):
     @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.random, "uniform", return_value=0.25)
     @patch.object(gemini.time, "sleep")
-    @patch.object(gemini.requests, "post")
+    @patch.object(gemini.requests.Session, "post")
     def test_503_then_success(self, post, sleep, _random, _setting):
         post.side_effect = [response(503), response(200, FRENCH)]
         self.assertEqual(gemini.generate_article(ROW)["title"], FRENCH["title"])
@@ -86,16 +91,88 @@ class GeminiRetryTests(unittest.TestCase):
     @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.random, "uniform", return_value=0)
     @patch.object(gemini.time, "sleep")
-    @patch.object(gemini.requests, "post")
+    @patch.object(gemini.requests.Session, "post")
     def test_fallback_after_backoff(self, post, sleep, _random, _setting):
-        post.side_effect = [response(503) for _ in range(4)] + [response(200, FRENCH)]
+        post.side_effect = [response(503) for _ in range(3)] + [response(200, FRENCH)]
         self.assertEqual(gemini.generate_article(ROW)["title"], FRENCH["title"])
-        self.assertEqual(sleep.call_args_list, [call(2), call(4), call(8)])
+        self.assertEqual(sleep.call_args_list, [call(2), call(4)])
         self.assertIn("/models/test-fallback:", post.call_args.args[0])
+
+    def test_session_reused_and_timeouts_bounded_across_models(self):
+        with patch.object(gemini.requests, "Session") as factory, \
+             patch.object(gemini.time, "sleep") as sleep:
+            session = factory.return_value.__enter__.return_value
+            session.post.side_effect = [
+                response(503), response(503), response(503),
+                requests.exceptions.ConnectTimeout(), requests.exceptions.ReadTimeout(),
+                requests.exceptions.ReadTimeout(),
+            ]
+            with self.assertRaises(requests.exceptions.ReadTimeout):
+                gemini._request_gemini({}, "test-key", session)
+            self.assertEqual(session.post.call_count, 6)
+            self.assertEqual(sleep.call_count, 4)
+            for invocation in session.post.call_args_list:
+                self.assertEqual(invocation.kwargs["timeout"], (5.0, 28.0))
+            self.assertIn("/models/test-primary:", session.post.call_args_list[0].args[0])
+            self.assertIn("/models/test-fallback:", session.post.call_args_list[3].args[0])
+
+    def test_fallback_defaults_to_one_attempt_after_primary_503s(self):
+        with patch.dict(os.environ, {
+            "GEMINI_MAX_RETRIES": "2", "GEMINI_FALLBACK_MAX_RETRIES": "",
+        }), patch.object(gemini.time, "sleep") as sleep:
+            session = unittest.mock.Mock()
+            session.post.side_effect = [
+                response(503), response(503), response(503),
+                requests.exceptions.ReadTimeout(),
+            ]
+            with self.assertRaises(requests.exceptions.ReadTimeout):
+                gemini._request_gemini({}, "test-key", session)
+            self.assertEqual(session.post.call_count, 4)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertIn("/models/test-fallback:", session.post.call_args.args[0])
+
+    def test_legacy_attempts_and_retry_precedence(self):
+        with patch.dict(os.environ, {"GEMINI_MAX_RETRIES": "", "GEMINI_MAX_ATTEMPTS": "4"}):
+            self.assertEqual(gemini._primary_retries(), 3)
+        with patch.dict(os.environ, {"GEMINI_MAX_RETRIES": "1", "GEMINI_MAX_ATTEMPTS": "4"}):
+            self.assertEqual(gemini._primary_retries(), 1)
+
+    def test_generation_and_correction_share_session(self):
+        with patch.object(gemini, "setting", return_value="test-key"), \
+             patch.object(gemini.requests, "Session") as factory:
+            session = factory.return_value.__enter__.return_value
+            session.post.side_effect = [response(200, {}), response(200, FRENCH)]
+            self.assertEqual(gemini.generate_article(ROW)["title"], FRENCH["title"])
+            factory.assert_called_once()
+            self.assertEqual(session.post.call_count, 2)
+            factory.return_value.__exit__.assert_called_once()
+
+    def test_configurable_timeouts_and_attempts(self):
+        with patch.dict(os.environ, {
+            "GEMINI_CONNECT_TIMEOUT": "1.5", "GEMINI_READ_TIMEOUT": "12",
+            "GEMINI_MAX_RETRIES": "0", "GEMINI_FALLBACK_MODEL": "",
+        }), patch.object(gemini.requests, "Session") as factory:
+            session = factory.return_value.__enter__.return_value
+            session.post.return_value = response(503)
+            with self.assertRaises(requests.HTTPError):
+                gemini._request_gemini({}, "test-key", session)
+            session.post.assert_called_once()
+            self.assertEqual(session.post.call_args.kwargs["timeout"], (1.5, 12.0))
+
+    def test_invalid_configuration_fails_before_request(self):
+        for name, value in (("GEMINI_CONNECT_TIMEOUT", "0"),
+                            ("GEMINI_READ_TIMEOUT", "nan"),
+                            ("GEMINI_MAX_RETRIES", "5"),
+                            ("GEMINI_FALLBACK_MAX_RETRIES", "-1")):
+            with self.subTest(name=name), patch.dict(os.environ, {name: value}):
+                session = unittest.mock.Mock()
+                with self.assertRaisesRegex(ValueError, name):
+                    gemini._request_gemini({}, "test-key", session)
+                session.post.assert_not_called()
 
     @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.time, "sleep")
-    @patch.object(gemini.requests, "post")
+    @patch.object(gemini.requests.Session, "post")
     def test_correction_also_retries(self, post, sleep, _setting):
         invalid = {**FRENCH, "html": "<p>Always check the engine oil regularly and follow the instructions in your owner manual to keep your vehicle running smoothly for many years.</p>"}
         post.side_effect = [response(200, invalid), response(503), response(200, FRENCH)]
@@ -106,14 +183,14 @@ class GeminiRetryTests(unittest.TestCase):
         self.assertIn("tout le texte visible", correction)
 
     @patch.object(gemini, "setting", return_value="test-key")
-    @patch.object(gemini.requests, "post")
+    @patch.object(gemini.requests.Session, "post")
     def test_non_retryable_error_propagates(self, post, _setting):
         post.return_value = response(400)
         with self.assertRaises(requests.HTTPError):
             gemini.generate_article(ROW)
         self.assertEqual(post.call_count, 1)
 
-    @patch.object(gemini.requests, "post")
+    @patch.object(gemini.requests.Session, "post")
     def test_mock_never_calls_api(self, post):
         self.assertIn("html", gemini.generate_article(ROW, mock=True))
         post.assert_not_called()

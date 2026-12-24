@@ -36,7 +36,13 @@ jobs:
             secret_prefix: AUTOMAINTENANCE
     env:
       BLOG_PROFILE: ${{ matrix.profile }}
-      GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-3.8-flash' }}
+      GEMINI_MODEL: ${{ vars[format('{0}_GEMINI_MODEL', matrix.secret_prefix)] || vars.GEMINI_MODEL }}
+      GEMINI_FALLBACK_MODEL: ${{ vars[format('{0}_GEMINI_FALLBACK_MODEL', matrix.secret_prefix)] || vars.GEMINI_FALLBACK_MODEL }}
+      GEMINI_CONNECT_TIMEOUT: ${{ vars.GEMINI_CONNECT_TIMEOUT }}
+      GEMINI_READ_TIMEOUT: ${{ vars.GEMINI_READ_TIMEOUT }}
+      GEMINI_MAX_RETRIES: ${{ vars.GEMINI_MAX_RETRIES }}
+      GEMINI_FALLBACK_MAX_RETRIES: ${{ vars.GEMINI_FALLBACK_MAX_RETRIES }}
+      GEMINI_MAX_ATTEMPTS: ${{ vars.GEMINI_MAX_ATTEMPTS }}
       PYTHONUNBUFFERED: "1"
       PYTHONIOENCODING: utf-8
 
