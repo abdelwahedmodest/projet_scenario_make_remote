@@ -1,159 +1,146 @@
 import importlib
 import json
 import os
+import subprocess
+import sys
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import patch, call
 
 import requests
 
+from modules.article_metadata import validate_article, visible_text
 
 gemini = importlib.import_module("modules.02_generate_article_gemini")
 
-
-VALID_ARTICLE = {
-    "title": "A thoughtful weekend in Lisbon",
-    "html": "<p>Article</p>",
-    "description": "Explore Lisbon on foot with practical ideas for a relaxed weekend.",
-    "labels": ["Lisbon travel", "weekend walks", "local sights"],
+FRENCH = {
+    "title": "Conseils pour entretenir sa voiture au quotidien",
+    "html": "<h2>Entretien courant</h2><p>Vérifiez régulièrement les niveaux de votre voiture et consultez le carnet du constructeur pour connaître les intervalles recommandés.</p>",
+    "description": "Découvrez les vérifications courantes pour entretenir votre voiture et suivre les recommandations du constructeur.",
+    "labels": ["entretien automobile", "conseils pratiques", "entretien du véhicule"],
 }
+ROW = {"A": "Europe", "B": "France", "C": "Entretien", "D": "Entretien automobile", "E": "Conseils pratiques"}
 
 
-def _response(status_code, payload):
-    response = requests.Response()
-    response.status_code = status_code
-    response._content = json.dumps(payload).encode("utf-8")
-    response.headers["Content-Type"] = "application/json"
-    return response
+def response(status, article=None):
+    result = requests.Response()
+    result.status_code = status
+    payload = {"error": {"message": "unavailable"}} if article is None else {
+        "candidates": [{"content": {"parts": [{"text": json.dumps(article)}]}}]
+    }
+    result._content = json.dumps(payload).encode()
+    return result
 
 
-@patch.dict(os.environ, {"BLOG_PROFILE": "travel"})
-class GeminiFallbackTests(unittest.TestCase):
-    def setUp(self):
-        self.row = {
-            "A": "Europe",
-            "B": "Lisbon",
-            "C": "Slow travel",
-            "D": "A Weekend in Lisbon",
-            "E": "A relaxed weekend itinerary",
-        }
+class FrenchValidationTests(unittest.TestCase):
+    def test_visible_french_ignores_attributes_and_scripts(self):
+        html = ('<div title="English attributes are not editorial content">'
+                '<script>the quick brown fox jumps over the lazy dog</script>'
+                '<style>body { color: red }</style><span hidden>hidden English text</span>'
+                '<p>Vérifiez les niveaux &amp; entretenez votre voiture.</p></div>')
+        self.assertEqual(visible_text(html), "Vérifiez les niveaux & entretenez votre voiture.")
+        article = {**FRENCH, "html": html}
+        self.assertEqual(validate_article(article, french=True)["html"], html)
 
+    def test_short_labels_and_brands_are_tolerated(self):
+        article = {**FRENCH, "labels": ["Toyota", "ABS", "entretien courant"]}
+        self.assertEqual(validate_article(article, french=True)["labels"], article["labels"])
+
+    def test_english_paragraph_rejected(self):
+        article = {**FRENCH, "html": "<p>Always check the engine oil regularly and follow the instructions in your owner manual to keep your vehicle running smoothly for many years.</p>"}
+        with self.assertRaisesRegex(ValueError, "français"):
+            validate_article(article, french=True)
+
+
+@patch.dict(os.environ, {"BLOG_PROFILE": "automaintenance", "GEMINI_FALLBACK_MODEL": "test-fallback"})
+class GeminiRetryTests(unittest.TestCase):
     @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.requests, "post")
-    def test_503_switches_to_first_fallback_model(self, post, _setting):
-        post.side_effect = [
-            _response(503, {"error": {"message": "Service unavailable"}}),
-            _response(
-                200,
-                {"candidates": [{"content": {"parts": [{"text": json.dumps(VALID_ARTICLE)}]}}]},
-            ),
-        ]
-
-        with self.assertLogs(gemini.LOGGER, level="WARNING"):
-            article = gemini.generate_article(self.row)
-
-        self.assertEqual(article["html"], VALID_ARTICLE["html"])
-        self.assertIn("/models/gemini-3.5-flash-lite:", post.call_args_list[0].args[0])
-        self.assertIn("/models/gemini-3.8-flash:", post.call_args_list[1].args[0])
-
-    @patch.object(gemini, "setting", return_value="test-key")
-    @patch.object(gemini.requests, "post")
-    def test_quota_403_uses_next_model(self, post, _setting):
-        post.side_effect = [
-            _response(403, {"error": {"message": "RESOURCE_EXHAUSTED: quota exceeded"}}),
-            _response(
-                200,
-                {"candidates": [{"content": {"parts": [{"text": json.dumps(VALID_ARTICLE)}]}}]},
-            ),
-        ]
-
-        with self.assertLogs(gemini.LOGGER, level="WARNING"):
-            gemini.generate_article(self.row)
-
-        self.assertEqual(post.call_count, 2)
-        self.assertIn("/models/gemini-3.8-flash:", post.call_args_list[1].args[0])
-
-    @patch.object(gemini, "setting", return_value="test-key")
-    @patch.object(gemini.requests, "post")
-    def test_timeout_switches_model_and_uses_shorter_timeout(self, post, _setting):
-        post.side_effect = [
-            requests.exceptions.ReadTimeout("read timed out"),
-            _response(
-                200,
-                {"candidates": [{"content": {"parts": [{"text": json.dumps(VALID_ARTICLE)}]}}]},
-            ),
-        ]
-
-        with self.assertLogs(gemini.LOGGER, level="WARNING"):
-            article = gemini.generate_article(self.row)
-
-        self.assertEqual(article["html"], VALID_ARTICLE["html"])
-        self.assertEqual(post.call_args_list[0].kwargs["timeout"], (10, 60))
-        self.assertIn("/models/gemini-3.8-flash:", post.call_args_list[1].args[0])
-
-    @patch.object(gemini, "setting", return_value="test-key")
-    @patch.object(gemini.requests, "post")
-    def test_invalid_json_retries_once(self, post, _setting):
-        def success(text):
-            return _response(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
-
-        post.side_effect = [success("invalid JSON"), success(json.dumps(VALID_ARTICLE))]
-        with self.assertLogs(gemini.LOGGER, level="WARNING"):
-            article = gemini.generate_article(self.row)
-        self.assertEqual(article["html"], VALID_ARTICLE["html"])
-        self.assertEqual(post.call_count, 2)
-
-    @patch.object(gemini, "setting", return_value="test-key")
-    @patch.object(gemini, "is_automaintenance", return_value=True)
-    @patch.object(gemini.requests, "post")
-    def test_english_label_is_reported_in_correction(self, post, _auto, _setting):
-        valid = {
-            "title": "Conseils pour entretenir sa voiture au quotidien",
-            "html": "<h2>Entretien courant</h2><p>Vérifiez régulièrement les niveaux de votre voiture.</p>",
-            "description": "Découvrez les vérifications courantes pour entretenir votre voiture au quotidien.",
-            "labels": ["entretien automobile", "système ABS", "capteurs de vitesse de roue"],
-        }
-        invalid = {**valid, "labels": ["entretien automobile", "système ABS", "wheel speed sensors"]}
-
-        def success(article):
-            return _response(200, {"candidates": [{"content": {"parts": [{"text": json.dumps(article)}]}}]})
-
-        post.side_effect = [success(invalid), success(valid)]
-        with self.assertLogs(gemini.LOGGER, level="WARNING"):
-            result = gemini.generate_article(self.row)
-        self.assertEqual(result["labels"], valid["labels"])
+    def test_english_label_is_reported_in_correction(self, post, _setting):
+        invalid = {**FRENCH, "labels": ["entretien automobile", "système ABS", "wheel speed sensors"]}
+        post.side_effect = [response(200, invalid), response(200, FRENCH)]
+        result = gemini.generate_article(ROW)
+        self.assertEqual(result["labels"], FRENCH["labels"])
         correction = post.call_args_list[1].kwargs["json"]["contents"][0]["parts"][0]["text"]
         self.assertIn("wheel speed sensors", correction)
-        self.assertEqual(post.call_count, 2)
 
     @patch.object(gemini, "setting", return_value="test-key")
     @patch.object(gemini.time, "sleep")
     @patch.object(gemini.requests, "post")
-    def test_full_model_pass_retries_after_all_models_return_503(
-        self, post, sleep, _setting
-    ):
-        model_count = len(
-            [gemini.MODEL_NAME]
-            + [model for model in gemini.FALLBACK_MODELS if model != gemini.MODEL_NAME]
+    def test_timeout_and_quota_are_retried(self, post, sleep, _setting):
+        quota = response(403)
+        quota._content = b'{"error": {"message": "RESOURCE_EXHAUSTED quota"}}'
+        post.side_effect = [requests.exceptions.ReadTimeout(), quota, response(200, FRENCH)]
+        self.assertEqual(gemini.generate_article(ROW)["title"], FRENCH["title"])
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch.object(gemini, "setting", return_value="test-key")
+    @patch.object(gemini.random, "uniform", return_value=0.25)
+    @patch.object(gemini.time, "sleep")
+    @patch.object(gemini.requests, "post")
+    def test_503_then_success(self, post, sleep, _random, _setting):
+        post.side_effect = [response(503), response(200, FRENCH)]
+        self.assertEqual(gemini.generate_article(ROW)["title"], FRENCH["title"])
+        sleep.assert_called_once_with(2.25)
+        self.assertEqual(post.call_args_list[0].args[0], post.call_args_list[1].args[0])
+
+    @patch.object(gemini, "setting", return_value="test-key")
+    @patch.object(gemini.random, "uniform", return_value=0)
+    @patch.object(gemini.time, "sleep")
+    @patch.object(gemini.requests, "post")
+    def test_fallback_after_backoff(self, post, sleep, _random, _setting):
+        post.side_effect = [response(503) for _ in range(4)] + [response(200, FRENCH)]
+        self.assertEqual(gemini.generate_article(ROW)["title"], FRENCH["title"])
+        self.assertEqual(sleep.call_args_list, [call(2), call(4), call(8)])
+        self.assertIn("/models/test-fallback:", post.call_args.args[0])
+
+    @patch.object(gemini, "setting", return_value="test-key")
+    @patch.object(gemini.time, "sleep")
+    @patch.object(gemini.requests, "post")
+    def test_correction_also_retries(self, post, sleep, _setting):
+        invalid = {**FRENCH, "html": "<p>Always check the engine oil regularly and follow the instructions in your owner manual to keep your vehicle running smoothly for many years.</p>"}
+        post.side_effect = [response(200, invalid), response(503), response(200, FRENCH)]
+        self.assertEqual(gemini.generate_article(ROW)["title"], FRENCH["title"])
+        self.assertEqual(post.call_count, 3)
+        sleep.assert_called_once()
+        correction = post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("tout le texte visible", correction)
+
+    @patch.object(gemini, "setting", return_value="test-key")
+    @patch.object(gemini.requests, "post")
+    def test_non_retryable_error_propagates(self, post, _setting):
+        post.return_value = response(400)
+        with self.assertRaises(requests.HTTPError):
+            gemini.generate_article(ROW)
+        self.assertEqual(post.call_count, 1)
+
+    @patch.object(gemini.requests, "post")
+    def test_mock_never_calls_api(self, post):
+        self.assertIn("html", gemini.generate_article(ROW, mock=True))
+        post.assert_not_called()
+
+
+class MockCliTests(unittest.TestCase):
+    def test_profile_mock_without_env_file(self):
+        env = os.environ.copy()
+        env.pop("BLOG_MOCK", None)
+        env.pop("BLOG_PROFILE", None)
+        result = subprocess.run(
+            [sys.executable, "main.py", "--profile", "automaintenance", "--module", "2", "--mock", "--json"],
+            capture_output=True, text=True, env=env,
         )
-        unavailable_responses = [
-            _response(503, {"error": {"message": "Service unavailable"}})
-            for _ in range(model_count)
-        ]
-        post.side_effect = [
-            *unavailable_responses,
-            _response(
-                200,
-                {"candidates": [{"content": {"parts": [{"text": json.dumps(VALID_ARTICLE)}]}}]},
-            ),
-        ]
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("html", json.loads(result.stdout))
 
-        with self.assertLogs(gemini.LOGGER, level="WARNING"):
-            article = gemini.generate_article(self.row)
-
-        self.assertEqual(article["html"], VALID_ARTICLE["html"])
-        self.assertEqual(post.call_count, model_count + 1)
-        self.assertEqual(sleep.call_args_list, [call(5)])
-        self.assertIn("/models/gemini-3.5-flash-lite:", post.call_args_list[-1].args[0])
+    def test_full_profile_mock_without_credentials(self):
+        env = os.environ.copy()
+        env.pop("BLOG_PROFILE", None)
+        env.pop("BLOGGER_BLOG_ID", None)
+        result = subprocess.run(
+            [sys.executable, "main.py", "--profile", "automaintenance", "--mock", "--json"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "success")
 
 
 if __name__ == "__main__":

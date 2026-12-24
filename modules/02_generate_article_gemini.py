@@ -2,6 +2,8 @@
 # Les imports fournissent le client HTTP, les données requises et les paramètres.
 import json
 import logging
+import os
+import random
 import time
 
 import requests
@@ -12,20 +14,14 @@ LOGGER = logging.getLogger(__name__)
 
 # Le modèle suit exactement celui déclaré dans le blueprint Make.
 MODEL_NAME = "gemini-3.5-flash-lite"
-# Les modèles Flash disponibles sont privilégiés aux modèles expérimentaux.
-FALLBACK_MODELS = (
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
-)
-MAX_MODEL_PASSES = 3
-RETRY_BACKOFF_SECONDS = (5, 15)
+MAX_ATTEMPTS = 4
+RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 SYSTEM_INSTRUCTION = (
     "Tu rédiges des articles éditoriaux structurés. Réponds uniquement avec un objet "
     "JSON conforme au schéma demandé. Le champ html contient un fragment HTML propre "
-    "avec des balises h2, h3, p et ul, sans enveloppe html ou body."
+    "avec des balises h2, h3, p et ul, sans enveloppe html ou body. "
+    "Pour Auto Maintenance 360, tout le texte visible du fragment HTML, y compris "
+    "les titres et paragraphes, doit être en français."
 )
 
 
@@ -57,12 +53,55 @@ def build_prompt(row: dict) -> str:
 
 def is_retryable_response(response: requests.Response) -> bool:
     """Identifie les réponses temporaires ou les quotas épuisés."""
-    if response.status_code in {429, 500, 502, 503, 504}:
+    if response.status_code in RETRYABLE_STATUSES:
         return True
     if response.status_code != 403:
         return False
     error_text = response.text.lower()
     return "quota" in error_text or "resource_exhausted" in error_text
+
+
+def _request_gemini(request_data: dict, api_key: str) -> requests.Response:
+    """Réessaie les erreurs temporaires puis utilise le modèle de secours."""
+    fallback = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash").strip()
+    models = [MODEL_NAME]
+    if fallback and fallback != MODEL_NAME:
+        models.append(fallback)
+    last_error = None
+    for model in models:
+        endpoint = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = requests.post(
+                    endpoint, headers={"x-goog-api-key": api_key},
+                    json=request_data, timeout=(10, 60),
+                )
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
+                last_error = error
+                LOGGER.warning("Gemini modèle=%s tentative=%s HTTP=indisponible (%s)",
+                               model, attempt, type(error).__name__)
+            else:
+                LOGGER.log(logging.INFO if response.ok else logging.WARNING,
+                           "Gemini modèle=%s tentative=%s HTTP=%s",
+                           model, attempt, response.status_code)
+                if response.ok:
+                    return response
+                if not is_retryable_response(response):
+                    response.raise_for_status()
+                last_error = response
+            if attempt < MAX_ATTEMPTS:
+                delay = 2 ** attempt + random.uniform(0, 1)
+                LOGGER.warning("Gemini modèle=%s nouvelle tentative dans %.1f s", model, delay)
+                time.sleep(delay)
+        LOGGER.warning("Gemini modèle=%s indisponible après %s tentatives.", model, MAX_ATTEMPTS)
+    if isinstance(last_error, requests.Response):
+        last_error.raise_for_status()
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("Aucune réponse reçue de Gemini.")
 
 
 def generate_article(row: dict, mock: bool = False) -> dict:
@@ -91,62 +130,7 @@ def generate_article(row: dict, mock: bool = False) -> dict:
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "responseSchema": ARTICLE_SCHEMA},
     }
-    # Le modèle principal est suivi des secours, sans le répéter dans la séquence.
-    models = [MODEL_NAME] + [model for model in FALLBACK_MODELS if model != MODEL_NAME]
-    last_failure = None
-    response = None
-    for pass_index in range(MAX_MODEL_PASSES):
-        for model in models:
-            endpoint = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent"
-            )
-            try:
-                current_response = requests.post(
-                    endpoint,
-                    headers={"x-goog-api-key": api_key},
-                    json=request_data,
-                    timeout=(10, 60),
-                )
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
-                last_failure = error
-                LOGGER.warning(
-                    "Gemini %s indisponible (%s); passage au modèle suivant.",
-                    model,
-                    type(error).__name__,
-                )
-                continue
-
-            if current_response.ok:
-                response = current_response
-                break
-            if not is_retryable_response(current_response):
-                current_response.raise_for_status()
-
-            last_failure = current_response
-            LOGGER.warning(
-                "Gemini %s indisponible temporairement (HTTP %s); passage au modèle suivant.",
-                model,
-                current_response.status_code,
-            )
-
-        if response is not None:
-            break
-        if pass_index < MAX_MODEL_PASSES - 1:
-            delay = RETRY_BACKOFF_SECONDS[pass_index]
-            LOGGER.warning(
-                "Tous les modèles Gemini sont indisponibles; nouvelle passe dans %s s.",
-                delay,
-            )
-            time.sleep(delay)
-
-    if response is None:
-        if isinstance(last_failure, requests.Response):
-            last_failure.raise_for_status()
-        if last_failure is not None:
-            raise last_failure
-        raise RuntimeError("Aucune réponse reçue des modèles Gemini.")
-    response.raise_for_status()
+    response = _request_gemini(request_data, api_key)
     try:
         return _parse_generated_article(response)
     except ValueError as error:
@@ -157,19 +141,17 @@ def generate_article(row: dict, mock: bool = False) -> dict:
     correction = (
         prompt + "\nCorrection requise. Retourne un JSON complet conforme au schéma. "
         f"Motif du rejet précédent : {reason} "
-        "Pour Auto Maintenance 360, traduis chaque label en français, "
-        "y compris les noms techniques, en conservant les sigles usuels. "
         "La description doit faire 120 à 155 caractères, espaces compris. "
-        "Respecte la langue du profil et renseigne tous les champs."
+        "Respecte la langue du profil et renseigne tous les champs. "
+        + ("Pour Auto Maintenance 360, rédige tout le texte visible du bloc HTML "
+           "en français, y compris les titres, paragraphes et labels techniques. "
+           if is_automaintenance() else "Rédige le contenu en anglais. ")
     )
     retry_data = {
         **request_data,
         "contents": [{"role": "user", "parts": [{"text": correction}]}],
     }
-    retry = requests.post(
-        endpoint, headers={"x-goog-api-key": api_key}, json=retry_data, timeout=(10, 60)
-    )
-    retry.raise_for_status()
+    retry = _request_gemini(retry_data, api_key)
     try:
         return _parse_generated_article(retry)
     except ValueError as error:

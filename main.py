@@ -36,7 +36,7 @@ def run_pipeline(mock: bool = False) -> dict:
         return {"status": "no_rows"}
     from modules.common import setting
 
-    blog_id = setting("BLOGGER_BLOG_ID")
+    blog_id = "mock-blog-id" if mock else setting("BLOGGER_BLOG_ID")
     # La progression indique le titre ciblé sans afficher les credentials.
     LOGGER.info("Traitement de l'article : %s", row.get("D", ""))
     # Gemini rédige l'article anglais à partir des champs source.
@@ -141,6 +141,8 @@ def main() -> int:
     )
     # Les options sont extraites de la ligne de commande.
     args = parser.parse_args()
+    if args.mock:
+        os.environ["BLOG_MOCK"] = "1"
     if args.profile:
         os.environ["BLOG_PROFILE"] = args.profile
     try:

@@ -36,6 +36,7 @@ jobs:
             secret_prefix: AUTOMAINTENANCE
     env:
       BLOG_PROFILE: ${{ matrix.profile }}
+      GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-3.8-flash' }}
       PYTHONUNBUFFERED: "1"
       PYTHONIOENCODING: utf-8
 
