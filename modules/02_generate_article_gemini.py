@@ -2,6 +2,7 @@
 # Les imports fournissent le client HTTP, les données requises et les paramètres.
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -12,9 +13,7 @@ from modules.article_metadata import ARTICLE_SCHEMA, is_automaintenance, validat
 
 LOGGER = logging.getLogger(__name__)
 
-# Le modèle suit exactement celui déclaré dans le blueprint Make.
-MODEL_NAME = "gemini-3.5-flash-lite"
-MAX_ATTEMPTS = 4
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 SYSTEM_INSTRUCTION = (
     "Tu rédiges des articles éditoriaux structurés. Réponds uniquement avec un objet "
@@ -61,42 +60,87 @@ def is_retryable_response(response: requests.Response) -> bool:
     return "quota" in error_text or "resource_exhausted" in error_text
 
 
-def _request_gemini(request_data: dict, api_key: str) -> requests.Response:
-    """Réessaie les erreurs temporaires puis utilise le modèle de secours."""
-    fallback = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash").strip()
-    models = [MODEL_NAME]
-    if fallback and fallback != MODEL_NAME:
-        models.append(fallback)
+def _timeout_setting(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError as error:
+        raise ValueError(f"{name} doit être un nombre positif en secondes.") from error
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} doit être un nombre positif en secondes.")
+    return value
+
+
+def _retry_setting(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        retries = int(raw) if raw else default
+    except ValueError as error:
+        raise ValueError(f"{name} doit être un entier de 0 à 4.") from error
+    if not 0 <= retries <= 4:
+        raise ValueError(f"{name} doit être un entier de 0 à 4.")
+    return retries
+
+
+def _primary_retries() -> int:
+    # Compatibilité avec les profils utilisant encore le nombre total d'essais.
+    if not os.getenv("GEMINI_MAX_RETRIES", "").strip():
+        raw = os.getenv("GEMINI_MAX_ATTEMPTS", "").strip()
+        if raw:
+            try:
+                attempts = int(raw)
+            except ValueError as error:
+                raise ValueError("GEMINI_MAX_ATTEMPTS doit être un entier de 1 à 5.") from error
+            if not 1 <= attempts <= 5:
+                raise ValueError("GEMINI_MAX_ATTEMPTS doit être un entier de 1 à 5.")
+            return attempts - 1
+    return _retry_setting("GEMINI_MAX_RETRIES", 2)
+
+
+def _request_gemini(
+    request_data: dict, api_key: str, session: requests.Session
+) -> requests.Response:
+    """Réessaie les erreurs temporaires avec un nombre borné d'essais par modèle."""
+    primary = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
+    fallback = os.getenv("GEMINI_FALLBACK_MODEL", "").strip()
+    models = [primary] + ([fallback] if fallback and fallback != primary else [])
+    timeout = (
+        _timeout_setting("GEMINI_CONNECT_TIMEOUT", 5),
+        _timeout_setting("GEMINI_READ_TIMEOUT", 28),
+    )
+    primary_attempts = 1 + _primary_retries()
+    fallback_attempts = 1 + _retry_setting("GEMINI_FALLBACK_MAX_RETRIES", 0)
     last_error = None
-    for model in models:
+    for model_index, model in enumerate(models):
+        max_attempts = primary_attempts if model_index == 0 else fallback_attempts
         endpoint = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent"
         )
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        for attempt in range(1, max_attempts + 1):
             try:
-                response = requests.post(
+                response = session.post(
                     endpoint, headers={"x-goog-api-key": api_key},
-                    json=request_data, timeout=(10, 60),
+                    json=request_data, timeout=timeout,
                 )
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
                 last_error = error
-                LOGGER.warning("Gemini modèle=%s tentative=%s HTTP=indisponible (%s)",
-                               model, attempt, type(error).__name__)
+                LOGGER.warning("Gemini modèle=%s tentative=%s/%s HTTP=indisponible (%s)",
+                               model, attempt, max_attempts, type(error).__name__)
             else:
                 LOGGER.log(logging.INFO if response.ok else logging.WARNING,
-                           "Gemini modèle=%s tentative=%s HTTP=%s",
-                           model, attempt, response.status_code)
+                           "Gemini modèle=%s tentative=%s/%s HTTP=%s",
+                           model, attempt, max_attempts, response.status_code)
                 if response.ok:
                     return response
                 if not is_retryable_response(response):
                     response.raise_for_status()
                 last_error = response
-            if attempt < MAX_ATTEMPTS:
+            if attempt < max_attempts:
                 delay = 2 ** attempt + random.uniform(0, 1)
                 LOGGER.warning("Gemini modèle=%s nouvelle tentative dans %.1f s", model, delay)
                 time.sleep(delay)
-        LOGGER.warning("Gemini modèle=%s indisponible après %s tentatives.", model, MAX_ATTEMPTS)
+        LOGGER.warning("Gemini modèle=%s indisponible après %s tentatives.", model, max_attempts)
     if isinstance(last_error, requests.Response):
         last_error.raise_for_status()
     if last_error is not None:
@@ -130,32 +174,33 @@ def generate_article(row: dict, mock: bool = False) -> dict:
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "responseSchema": ARTICLE_SCHEMA},
     }
-    response = _request_gemini(request_data, api_key)
-    try:
-        return _parse_generated_article(response)
-    except ValueError as error:
-        reason = str(error)
-        LOGGER.warning("Réponse Gemini invalide, nouvelle tentative de correction : %s", reason)
+    with requests.Session() as session:
+        response = _request_gemini(request_data, api_key, session)
+        try:
+            return _parse_generated_article(response)
+        except ValueError as error:
+            reason = str(error)
+            LOGGER.warning("Réponse Gemini invalide, nouvelle tentative de correction : %s", reason)
 
-    # Une seule nouvelle demande pour éviter de publier un article incomplet.
-    correction = (
-        prompt + "\nCorrection requise. Retourne un JSON complet conforme au schéma. "
-        f"Motif du rejet précédent : {reason} "
-        "La description doit faire 120 à 155 caractères, espaces compris. "
-        "Respecte la langue du profil et renseigne tous les champs. "
-        + ("Pour Auto Maintenance 360, rédige tout le texte visible du bloc HTML "
-           "en français, y compris les titres, paragraphes et labels techniques. "
-           if is_automaintenance() else "Rédige le contenu en anglais. ")
-    )
-    retry_data = {
-        **request_data,
-        "contents": [{"role": "user", "parts": [{"text": correction}]}],
-    }
-    retry = _request_gemini(retry_data, api_key)
-    try:
-        return _parse_generated_article(retry)
-    except ValueError as error:
-        raise RuntimeError("Article Gemini invalide après correction.") from error
+        # Une seule nouvelle demande pour éviter de publier un article incomplet.
+        correction = (
+            prompt + "\nCorrection requise. Retourne un JSON complet conforme au schéma. "
+            f"Motif du rejet précédent : {reason} "
+            "La description doit faire 120 à 155 caractères, espaces compris. "
+            "Respecte la langue du profil et renseigne tous les champs. "
+            + ("Pour Auto Maintenance 360, rédige tout le texte visible du bloc HTML "
+               "en français, y compris les titres, paragraphes et labels techniques. "
+               if is_automaintenance() else "Rédige le contenu en anglais. ")
+        )
+        retry_data = {
+            **request_data,
+            "contents": [{"role": "user", "parts": [{"text": correction}]}],
+        }
+        retry = _request_gemini(retry_data, api_key, session)
+        try:
+            return _parse_generated_article(retry)
+        except ValueError as error:
+            raise RuntimeError("Article Gemini invalide après correction.") from error
 
 
 def _parse_generated_article(response: requests.Response) -> dict:

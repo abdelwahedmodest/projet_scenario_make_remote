@@ -82,12 +82,28 @@ script s'arrête avec un message explicite. Sans profil, `.env` est chargé.
 L'exécution directe accepte également `python main.py --profile <nom_blog>`;
 la variable `BLOG_PROFILE=<nom_blog>` est aussi prise en charge.
 
-La génération d'article utilise `gemini-3.5-flash-lite` en premier. En cas de
-HTTP 429/503 ou d'un quota signalé en HTTP 403, elle essaie dans l'ordre
-`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`,
-`gemini-3.5-flash-lite`, puis `gemini-3.1-flash-lite` (sans répéter le modèle
-principal). Les erreurs temporaires HTTP 500/502/504 conservent leurs reprises
-avec délai croissant.
+La génération utilise `GEMINI_MODEL` (défaut `gemini-3.5-flash-lite`).
+`GEMINI_FALLBACK_MODEL` est facultatif et désactivé si vide. Choisissez des
+identifiants disponibles pour votre clé dans Google AI Studio.
+
+`GEMINI_CONNECT_TIMEOUT` et `GEMINI_READ_TIMEOUT` règlent les délais en secondes
+(défauts 5 et 28). Le délai de lecture correspond à une période d'inactivité
+réseau. `GEMINI_MAX_RETRIES` limite les reprises du principal après le premier
+essai (défaut 2, de 0 à 4). `GEMINI_FALLBACK_MAX_RETRIES` limite celles du secours
+(défaut 0, de 0 à 4). Le secours est donc tenté une seule fois par défaut.
+Les reprises utilisent un délai croissant avec jitter. Une correction
+éditoriale peut lancer une seconde demande. `GEMINI_MAX_ATTEMPTS` reste accepté
+pour le principal si `GEMINI_MAX_RETRIES` est vide ou absent.
+
+En local, définissez les valeurs dans `.env.travel` et `.env.automaintenance`.
+Les variables déjà présentes dans l'environnement du processus prévalent.
+Dans GitHub Actions, configurez les variables de dépôt `GEMINI_MODEL`,
+`GEMINI_FALLBACK_MODEL` et les limites ci-dessus dans Settings → Secrets and
+variables → Actions → Variables. Les modèles peuvent être surchargés par
+`TRAVEL_GEMINI_MODEL`, `TRAVEL_GEMINI_FALLBACK_MODEL`,
+`AUTOMAINTENANCE_GEMINI_MODEL` et `AUTOMAINTENANCE_GEMINI_FALLBACK_MODEL`.
+Une variable de profil vide utilise la valeur commune. Pour désactiver tout
+secours, laissez les variables de secours communes et de profil vides.
 
 Activez les API correspondantes dans Google Cloud, configurez l'écran de
 consentement OAuth et utilisez un seul client OAuth « Application de bureau ».
